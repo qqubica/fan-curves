@@ -874,16 +874,22 @@ impl App {
                     } else if self.dev {
                         parts.push(format!("now {:.1}°", c.raw_temp.unwrap_or(f64::NAN)));
                     }
-                    if let Some(r) = c.rpm {
-                        parts.push(format!("{r:.0} rpm"));
+                    if let Some(r) = rpm_line(&c.rpms, c.applied && c.output_percent > 0.0) {
+                        parts.push(r);
                     }
                     if !c.applied {
                         parts.push("automatic / not applied".into());
                     }
-                    ui.label(
-                        RichText::new(parts.join(" · "))
-                            .font(FontId::monospace(11.5))
-                            .color(DIM),
+                    // Truncate to the space beside the channel tabs: a
+                    // four-header rpm list plus the "not applied" note is
+                    // wider than that. Hover shows the whole line.
+                    ui.add(
+                        eframe::egui::Label::new(
+                            RichText::new(parts.join(" · "))
+                                .font(FontId::monospace(11.5))
+                                .color(DIM),
+                        )
+                        .truncate(),
                     );
                 }
             });
@@ -1037,6 +1043,30 @@ fn text_button(text: &str) -> Button<'static> {
         .stroke(Stroke::NONE)
 }
 
+/// The NCT6686D tach reads 0 below roughly this speed, so a slow fan and a
+/// stopped one give the same reading.
+const TACH_FLOOR_RPM: f64 = 300.0;
+
+/// Every header's rpm in `ControlIds` order ("<300 · 342 · 323 rpm"), a dash
+/// for an unreadable one. Never only the first header, and never a max or
+/// mean: one header reading 0 beside spinning siblings must stay visible.
+/// While the channel drives its fans (`driven`), a 0 reading shows as
+/// "<300": the fan can be turning below the tach floor.
+fn rpm_line(rpms: &[Option<f64>], driven: bool) -> Option<String> {
+    if rpms.iter().all(Option::is_none) {
+        return None;
+    }
+    let values: Vec<String> = rpms
+        .iter()
+        .map(|r| match r {
+            None => "–".to_string(),
+            Some(v) if driven && *v <= 0.0 => format!("<{TACH_FLOOR_RPM:.0}"),
+            Some(v) => format!("{v:.0}"),
+        })
+        .collect();
+    Some(format!("{} rpm", values.join(" · ")))
+}
+
 /// Why-chip vocabulary (same phrases as the behavior log).
 pub fn describe(s: &ChannelStatus) -> String {
     match s.reason {
@@ -1060,4 +1090,27 @@ pub fn describe(s: &ChannelStatus) -> String {
 pub use eframe::egui::Painter;
 pub fn micro(painter: &Painter, pos: eframe::egui::Pos2, anchor: Align2, text: &str, color: Color32) {
     painter.text(pos, anchor, text, FontId::proportional(10.0), color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rpm_line;
+
+    #[test]
+    fn rpm_line_lists_every_header() {
+        assert_eq!(rpm_line(&[], true), None);
+        assert_eq!(rpm_line(&[None, None], true), None);
+        assert_eq!(rpm_line(&[Some(340.0)], true).as_deref(), Some("340 rpm"));
+        assert_eq!(
+            rpm_line(&[Some(0.0), Some(342.4), Some(323.0), Some(326.0)], true).as_deref(),
+            Some("<300 · 342 · 323 · 326 rpm")
+        );
+        assert_eq!(rpm_line(&[Some(1399.0), None], true).as_deref(), Some("1399 · – rpm"));
+    }
+
+    #[test]
+    fn zero_reads_as_stopped_only_when_not_driven() {
+        assert_eq!(rpm_line(&[Some(0.0), Some(0.0)], false).as_deref(), Some("0 · 0 rpm"));
+        assert_eq!(rpm_line(&[Some(0.0), Some(0.0)], true).as_deref(), Some("<300 · <300 rpm"));
+    }
 }

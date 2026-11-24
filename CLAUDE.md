@@ -385,6 +385,11 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   `adopt_tuning` is built on the same snapshot so what a preset overwrites
   and what undo restores cannot drift. Snapshots compare by value, so
   re-clicking the current preset pushes nothing.
+- **Detail line** (top right of the channel card): every assigned header's
+  rpm in `ControlIds` order, never only the first one and never a max or
+  mean. While the daemon applies a speed above 0 %, a 0 reading shows as
+  `<300` (the tach floor). The label truncates to the space beside the
+  channel tabs; hover shows the whole line.
 - **Why-chip**: explains, in the chart corner, why the commanded % differs
   from the curve's level (ramp, step-down hold with countdown, hysteresis,
   zero snap, safety floor, idle kick, stop probe, full speed, fans stopped).
@@ -432,6 +437,14 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   daemon's writes at low board temperatures, stalling or latching chassis
   headers at 0 rpm. BIOS chassis settings must have no fan-stop / 0 % /
   "silent" region. Full journal in `docs/history.md`.
+- **Observed 2026-11-19 to 2026-11-24, not yet explained**: `System Fan #1`
+  (`control/2`) often reads 0 rpm at 20 % after the case channel starts
+  from 0 %, while the other three case fans read about 330 rpm. It usually
+  recovers when the duty rises to 32–40 %. When it does spin at 20 % it reads
+  about 335 rpm, but on 2026-11-19 it also flickered between 0 and about
+  295 rpm. So the logs cannot separate a fan that did not start, a fan just
+  under the tach floor, and the EC issue above. Look at that fan the next
+  time its reading is 0. Do not add a start boost before that is known.
 - LibreHardwareMonitor-style `System Fan #N` names do not map onto ASRock's
   CHA_FAN labels, and the per-header rpm column order follows `ControlIds`.
 - **The GPU's LED has no software switch** (checked 2026-11-15; the card is an
