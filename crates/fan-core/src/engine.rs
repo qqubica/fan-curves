@@ -186,11 +186,8 @@ impl<B: HardwareBackend> FanEngine<B> {
         match next {
             Override::None => self.release_all_controls(),
             Override::FullSpeed => { self.drive_full_speed(); }
-            Override::Stop => {
-                // Full speed may still hold controls that no channel owns.
-                self.release_all_controls();
-                self.drive_stop();
-            }
+            // drive_stop also releases what full speed held outside the channels.
+            Override::Stop => { self.drive_stop(); }
         }
     }
 
@@ -434,7 +431,14 @@ impl<B: HardwareBackend> FanEngine<B> {
             // so the curves resume on valid evidence when it ends.
             let forced = match self.over {
                 Override::FullSpeed => Some((100.0, OutputReason::FullSpeed)),
-                Override::Stop if temp.is_some() => Some((0.0, OutputReason::FansStopped)),
+                // Only where the 0 % landed: a GPU fan at 0 % is driver
+                // automatic, and a failed write is back with the firmware.
+                Override::Stop
+                    if !ch.control_ids.is_empty()
+                        && ch.control_ids.iter().all(|id| override_writes.contains(id)) =>
+                {
+                    Some((0.0, OutputReason::FansStopped))
+                }
                 _ => None,
             };
             if let Some((level, why)) = forced {
@@ -626,6 +630,32 @@ mod tests {
         assert!(!status[0].effective_temp.is_nan(), "the averaging window keeps running");
         engine.set_fans_stopped(false);
         assert_eq!(log.borrow().get("c0"), Some(&None));
+    }
+
+    #[test]
+    fn stop_that_did_not_land_is_not_reported_as_stopped() {
+        let mut hw = FakeHw::new();
+        hw.fail = true;
+        let mut engine = FanEngine::new(hw, profile());
+        engine.set_fans_stopped(true);
+        let status = engine.tick(0.0);
+        assert!(engine.fans_stopped());
+        assert!(!status[0].applied);
+        assert_ne!(status[0].reason, OutputReason::FansStopped);
+        assert_eq!(engine.backend().written(), None, "a failed write goes back to firmware");
+    }
+
+    #[test]
+    fn full_speed_to_stop_releases_unowned_controls() {
+        let mut hw = FakeHw::new();
+        hw.controls.push(HwControl { id: "c1".into(), name: "Unassigned pump".into() });
+        let log = Rc::clone(&hw.pwm);
+        let mut engine = FanEngine::new(hw, profile());
+        engine.set_full_speed(true);
+        assert_eq!(log.borrow().get("c1"), Some(&Some(100.0)));
+        engine.set_fans_stopped(true);
+        assert_eq!(log.borrow().get("c1"), Some(&None));
+        assert_eq!(log.borrow().get("c0"), Some(&Some(0.0)));
     }
 
     #[test]

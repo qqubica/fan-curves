@@ -186,11 +186,11 @@ that a non-simulated daemon answers.
   on controls that a channel owns, while that channel has a temperature.
   Unassigned headers (a pump can sit there) and channels without a reading
   stay with the firmware; GPU fans go to driver automatic (the 0 % rule
-  below). Works while paused. The averaging windows keep running. The stop
+  below), so they do not stop and are not reported as stopped. Works while paused. The averaging windows keep running. The stop
   guard ends it when any channel's RAW temperature reaches
   `StopProbeMaxTempC`, capped at `STOP_ALL_MAX_TEMP_C` (80 °C); the trip is
   a behavior-log line. Full speed and fan stop replace each other; pause and
-  shutdown cancel both.
+  shutdown cancel both (`docs/lessons/fan-stop-override.md`).
 - **A fan header belongs to exactly ONE channel.** A header obeys one PWM
   value; with the same id on two channels the last writer silently wins every
   tick and a fan "won't turn on" with nothing to explain it.

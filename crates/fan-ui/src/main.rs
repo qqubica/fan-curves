@@ -645,7 +645,7 @@ impl App {
             (AMBER, text.to_string())
         } else if snap.full_speed {
             (AMBER, "Full speed — all fans at 100%".to_string())
-        } else if snap.fans_stopped {
+        } else if snap.fans_stopped && ch.is_some_and(|c| c.reason == OutputReason::FansStopped) {
             (AMBER, "Fans stopped — override".to_string())
         } else if !snap.applying {
             (Color32::from_white_alpha(102), "Paused — fans on the BIOS curve".to_string())
@@ -769,7 +769,7 @@ impl App {
                 .on_hover_text(format!(
                     "Temporarily stop every fan that a channel drives and that has a temperature \
                      reading. Headers in no channel stay on the BIOS curve. GPU fans go to the \
-                     driver's automatic control, which stops them only while the card is cool. \
+                     driver's automatic control, so the driver decides their speed. \
                      The stop ends by itself when any channel reaches the trial-stop temperature \
                      limit (at most {:.0} °C). Turn off to restore curves or firmware control.",
                     fan_core::STOP_ALL_MAX_TEMP_C

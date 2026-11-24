@@ -105,7 +105,7 @@ daemon with `fan-daemon.exe --send shutdown`, and delete the install folder.
   below the threshold, trial stop…).
 - **Pause** hands every fan back to the BIOS. In Developer mode, **Run all
   fans at full speed** and **Stop the fans** are temporary overrides for
-  testing airflow or noise. A stop ends by itself when any channel reaches
+  testing airflow or noise. The stop leaves GPU fans to the driver. A stop ends by itself when any channel reaches
   the trial-stop temperature limit (at most 80 °C).
 
 Logs for reviewing behaviour are in `%AppData%\FanCurves\logs`: a CSV row per
