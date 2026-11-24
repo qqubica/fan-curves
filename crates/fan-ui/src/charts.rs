@@ -317,6 +317,7 @@ fn why_text(s: &fan_core::ChannelStatus, snap: &Snapshot) -> String {
         R::IdleKick => "idle kick · spinning the stopped fan briefly".into(),
         R::StopProbe => "trial stop · resumes the moment the temp rises".into(),
         R::FullSpeed => "full speed override · all fans at 100%".into(),
+        R::FansStopped => "fans stopped override · ends at the temperature limit".into(),
         R::None => String::new(),
     }
 }

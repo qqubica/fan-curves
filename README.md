@@ -103,8 +103,10 @@ daemon with `fan-daemon.exe --send shutdown`, and delete the install folder.
 - **Why-chip**: whenever the fan speed differs from what the curve says, a
   chip on the chart explains why (ramping, waiting out a step-down, stopped
   below the threshold, trial stop…).
-- **Pause** hands every fan back to the BIOS. **Run all fans at full speed**
-  is a temporary override for testing airflow or noise.
+- **Pause** hands every fan back to the BIOS. In Developer mode, **Run all
+  fans at full speed** and **Stop the fans** are temporary overrides for
+  testing airflow or noise. A stop ends by itself when any channel reaches
+  the trial-stop temperature limit (at most 80 °C).
 
 Logs for reviewing behaviour are in `%AppData%\FanCurves\logs`: a CSV row per
 channel per tick, and `behavior.txt` with only the changes.

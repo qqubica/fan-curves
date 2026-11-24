@@ -356,6 +356,7 @@ fn describe(s: &ChannelStatus) -> String {
         OutputReason::IdleKick => "idle kick".into(),
         OutputReason::StopProbe => "stop probe (trial stop)".into(),
         OutputReason::FullSpeed => "full speed override".into(),
+        OutputReason::FansStopped => "fans stopped override".into(),
         OutputReason::None => "steady on the curve".into(),
     }
 }

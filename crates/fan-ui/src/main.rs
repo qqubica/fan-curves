@@ -355,6 +355,8 @@ pub struct Snapshot {
     pub applying: bool,
     pub full_speed: bool,
     pub full_speed_pending: bool,
+    pub fans_stopped: bool,
+    pub fans_stopped_pending: bool,
     pub read_only: bool,
     pub simulated: bool,
     pub profile_name: String,
@@ -397,8 +399,10 @@ impl Snapshot {
             connected: st.connected,
             daemon_version: st.daemon_version.clone(),
             applying: st.applying,
-            full_speed: st.displayed_full_speed(),
+            full_speed: st.displayed_overrides().0,
             full_speed_pending: st.pending_full_speed_toggles != 0,
+            fans_stopped: st.displayed_overrides().1,
+            fans_stopped_pending: st.pending_stop_toggles != 0,
             read_only: st.read_only,
             simulated: st.inventory.simulated,
             profile_name: st.profile_name.clone(),
@@ -630,10 +634,19 @@ impl App {
         // Status chip: pill + dot, the dot amber only while genuinely live.
         let (dot, text) = if !snap.connected {
             (FAINT, "Daemon not running".to_string())
-        } else if snap.full_speed_pending {
-            (AMBER, if snap.full_speed { "Setting all fans to full speed…" } else { "Restoring fan control…" }.to_string())
+        } else if snap.full_speed_pending || snap.fans_stopped_pending {
+            let text = if snap.full_speed {
+                "Setting all fans to full speed…"
+            } else if snap.fans_stopped {
+                "Stopping the fans…"
+            } else {
+                "Restoring fan control…"
+            };
+            (AMBER, text.to_string())
         } else if snap.full_speed {
             (AMBER, "Full speed — all fans at 100%".to_string())
+        } else if snap.fans_stopped {
+            (AMBER, "Fans stopped — override".to_string())
         } else if !snap.applying {
             (Color32::from_white_alpha(102), "Paused — fans on the BIOS curve".to_string())
         } else if ch.is_none_or(|c| c.raw_temp.is_none()) {
@@ -740,6 +753,30 @@ impl App {
                 .clicked()
             {
                 self.link.toggle_full_speed(ui.ctx());
+            }
+
+            ui.add_space(8.0);
+            let stop_button = Button::new(
+                RichText::new(if snap.fans_stopped { "Fans stopped: ON" } else { "Stop the fans" })
+                    .font(FontId::proportional(12.0))
+                    .color(if snap.fans_stopped { Color32::from_rgb(0x0b, 0x0b, 0x0e) } else { TEXT }),
+            )
+            .fill(if snap.fans_stopped { Color32::from_white_alpha(235) } else { CARD })
+            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(ui.available_width(), 34.0));
+            if ui.add_enabled(snap.connected, stop_button)
+                .on_hover_text(format!(
+                    "Temporarily stop every fan that a channel drives and that has a temperature \
+                     reading. Headers in no channel stay on the BIOS curve. GPU fans go to the \
+                     driver's automatic control, which stops them only while the card is cool. \
+                     The stop ends by itself when any channel reaches the trial-stop temperature \
+                     limit (at most {:.0} °C). Turn off to restore curves or firmware control.",
+                    fan_core::STOP_ALL_MAX_TEMP_C
+                ))
+                .clicked()
+            {
+                self.link.toggle_fans_stopped(ui.ctx());
             }
         }
 
@@ -1014,6 +1051,7 @@ pub fn describe(s: &ChannelStatus) -> String {
         OutputReason::IdleKick => "idle kick".into(),
         OutputReason::StopProbe => "trial stop — is this fan needed?".into(),
         OutputReason::FullSpeed => "full speed override".into(),
+        OutputReason::FansStopped => "fans stopped override".into(),
         OutputReason::None => String::new(),
     }
 }

@@ -473,6 +473,7 @@ fn describe(s: &ChannelStatus) -> String {
         OutputReason::IdleKick => "idle kick".into(),
         OutputReason::StopProbe => "stop probe (trial stop)".into(),
         OutputReason::FullSpeed => "full speed override".into(),
+        OutputReason::FansStopped => "fans stopped override".into(),
         OutputReason::None => String::new(),
     }
 }
@@ -700,12 +701,18 @@ fn main() {
 
     while !shared.stop.load(Ordering::SeqCst) {
         let now = start.elapsed().as_secs_f64();
-        let (statuses, profile_snapshot, telemetry_on) = {
+        let (statuses, profile_snapshot, telemetry_on, stop_trip) = {
             let mut engine = shared.engine.lock().unwrap();
             let statuses = engine.tick(now);
             shared.publish(&engine);
-            (statuses, engine.profile().clone(), engine.profile().telemetry_logging_enabled)
+            let stop_trip = engine.take_stop_guard_trip();
+            (statuses, engine.profile().clone(), engine.profile().telemetry_logging_enabled, stop_trip)
         };
+        if let Some(trip) = stop_trip {
+            let message = ipc::stop_guard_message(&trip);
+            println!("[{now:8.1}s] {message}");
+            shared.telemetry.lock().unwrap().event(&message);
+        }
         *shared.latest.lock().unwrap() = statuses.clone();
 
         // Record the tick into the strip history — the daemon is the resident

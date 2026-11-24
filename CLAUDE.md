@@ -182,6 +182,15 @@ that a non-simulated daemon answers.
   valid sensor. Not stored in the profile; turning it off releases the
   controls and the next tick resumes curves only if they were applying
   before. Pause and shutdown cancel it (`docs/lessons/full-speed-override.md`).
+- **Fan-stop override**: the same kind of temporary state, but 0 % and only
+  on controls that a channel owns, while that channel has a temperature.
+  Unassigned headers (a pump can sit there) and channels without a reading
+  stay with the firmware; GPU fans go to driver automatic (the 0 % rule
+  below). Works while paused. The averaging windows keep running. The stop
+  guard ends it when any channel's RAW temperature reaches
+  `StopProbeMaxTempC`, capped at `STOP_ALL_MAX_TEMP_C` (80 °C); the trip is
+  a behavior-log line. Full speed and fan stop replace each other; pause and
+  shutdown cancel both.
 - **A fan header belongs to exactly ONE channel.** A header obeys one PWM
   value; with the same id on two channels the last writer silently wins every
   tick and a fan "won't turn on" with nothing to explain it.
@@ -228,7 +237,8 @@ Changing them orphans every saved assignment; manual ones do not come back.
   line-delimited JSON, one request line → one reply line. Commands: `ping`,
   `status`, `profile`, `inventory`, `history`, `clear_history`,
   `update_profile`, `preset`, `apply`, `pause`, `set_full_speed`,
-  `toggle_full_speed`, `set_autostart`, `shutdown` (list with reply shapes at
+  `toggle_full_speed`, `set_fans_stopped`, `toggle_fans_stopped`,
+  `set_autostart`, `shutdown` (list with reply shapes at
   the top of `ipc.rs`).
 - **Read-only commands never take the engine lock.** A tick holds it through
   ~600 ms of EC write handshakes, so `ping`/`status`/`profile`/`inventory`
@@ -350,7 +360,8 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   dots). The edge glow on cards is white, never amber.
 - **Layout `252 | * | 300`**: sidebar (hero label, hero numeral of the
   selected channel's rolling average, status chip, PROFILE, preset cards,
-  Pause, Developer Mode, full-speed button, "Start with Windows", footer);
+  Pause, Developer Mode, full-speed and stop-the-fans buttons (developer
+  mode only), "Start with Windows", footer);
   middle = ONE card holding the segmented channel header, detail line, curve,
   hint and history strip; developer panel on the RIGHT as ONE card. No
   per-group boxes, no in-app title row (the OS caption carries icon and
@@ -376,7 +387,7 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   re-clicking the current preset pushes nothing.
 - **Why-chip**: explains, in the chart corner, why the commanded % differs
   from the curve's level (ramp, step-down hold with countdown, hysteresis,
-  zero snap, safety floor, idle kick, stop probe, full speed).
+  zero snap, safety floor, idle kick, stop probe, full speed, fans stopped).
 - **Full-speed button**: shows each click immediately from the parity of
   unacknowledged toggles, then reconciles with the daemon's reply; the daemon
   toggle stays atomic. Never run a status/inventory poll between queued
