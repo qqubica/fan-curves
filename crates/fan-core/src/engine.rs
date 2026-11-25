@@ -50,20 +50,34 @@ pub struct ChannelStatus {
     pub name: String,
     pub raw_temp: Option<f64>,
     /// Rolling average driving the curve; NaN until the channel has a reading.
+    #[serde(deserialize_with = "nan_if_null")]
     pub effective_temp: f64,
+    #[serde(deserialize_with = "nan_if_null")]
     pub output_percent: f64,
     pub rpm: Option<f64>,
     pub applied: bool,
+    #[serde(deserialize_with = "nan_if_null")]
     pub target_percent: f64,
     pub reason: OutputReason,
     /// The "other" % involved (pending step / curve level).
+    #[serde(deserialize_with = "nan_if_null")]
     pub reason_level: f64,
     /// StepDownHold: time to the step.
+    #[serde(deserialize_with = "nan_if_null")]
     pub reason_seconds: f64,
     /// Every assigned header's rpm, in `control_ids` order — `rpm` is just the
     /// first. A channel driving several headers can have one fan stalled while
     /// the rest spin, and only a per-header reading makes that visible.
     pub rpms: Vec<Option<f64>>,
+}
+
+/// JSON has no NaN: serde_json writes a NaN `f64` as `null`, and a plain
+/// `f64` field refuses `null` when it is read back. A channel without a
+/// temperature has a NaN average, so without this the UI could not parse the
+/// `status` reply at all: its channel list went empty and the selection
+/// fell back to the first channel.
+fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
 }
 
 /// A temporary developer override of the curves. Not stored in the profile.
@@ -562,6 +576,25 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// A channel without a temperature reports a NaN average, which JSON
+    /// carries as null. The status must still parse, or the UI loses every
+    /// channel at once.
+    #[test]
+    fn status_without_temperature_survives_json() {
+        let mut p = profile();
+        p.channels[0].sensor_ids.clear();
+        let mut e = FanEngine::new(FakeHw::new(), p);
+        e.apply();
+        let statuses = e.tick(1.0);
+        assert!(statuses[0].effective_temp.is_nan());
+        let json = serde_json::to_string(&statuses).unwrap();
+        assert!(json.contains("\"effective_temp\":null"));
+        let back: Vec<ChannelStatus> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.len(), 1);
+        assert!(back[0].effective_temp.is_nan());
+        assert_eq!(back[0].raw_temp, None);
     }
 
     #[test]

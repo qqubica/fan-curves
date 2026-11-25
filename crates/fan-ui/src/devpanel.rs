@@ -204,6 +204,8 @@ fn knob(
 pub struct Edited {
     pub any: bool,
     pub tuning: bool,
+    /// A refused edit's explanation, shown at the bottom of the window.
+    pub hint: Option<String>,
 }
 
 impl Edited {
@@ -214,6 +216,23 @@ impl Edited {
         self.any |= changed;
         self.tuning |= changed;
     }
+}
+
+/// True when `sensor` is the only one of the channel's assigned sensors that
+/// the backend currently lists. Unticking it would leave the channel without a
+/// temperature, and then its fans go back to automatic control. A stale id the
+/// backend cannot see gives no reading, so it does not count as another sensor.
+fn is_last_sensor(assigned: &[String], listed: &[&SourceItem], sensor: &str) -> bool {
+    assigned.iter().any(|id| id == sensor)
+        && listed.iter().filter(|s| assigned.contains(&s.id)).count() <= 1
+}
+
+fn last_sensor_hint(channel: &str) -> String {
+    format!(
+        "\u{201c}{channel}\u{201d} needs at least one temperature sensor. Without one, the \
+         channel has nothing to follow and its fans go back to automatic control. \
+         Tick another sensor first, then untick this one."
+    )
 }
 
 /// Draw the panel. Returns what changed (the caller pushes to the daemon).
@@ -360,22 +379,33 @@ pub fn draw(
             micro(ui, &format!("Temperature sensors ({}) — max wins", temperature_sensors.len()));
             ui.add_space(3.0);
             let mut sensor_rows = 0;
-            for s in temperature_sensors {
+            for s in &temperature_sensors {
                 sensor_rows += 1;
                 let mut on = profile.channels.get(channel)
                     .is_some_and(|c| c.sensor_ids.contains(&s.id));
+                let last = profile.channels.get(channel)
+                    .is_some_and(|c| is_last_sensor(&c.sensor_ids, &temperature_sensors, &s.id));
                 ui.horizontal_top(|ui| {
-                    if ui.add(Checkbox::without_text(&mut on)).changed() {
+                    let r = ui.add(Checkbox::without_text(&mut on));
+                    if r.changed() {
                         if let Some(ch) = profile.channels.get_mut(channel) {
                             if on {
                                 ch.sensor_ids.push(s.id.clone());
+                                changed.app(true);
+                            } else if last {
+                                // Refused: the next frame draws it ticked again.
+                                changed.hint = Some(last_sensor_hint(&ch.name));
+                                ui.ctx().request_repaint();
                             } else {
                                 ch.sensor_ids.retain(|i| *i != s.id);
+                                changed.app(true);
                             }
                             // Assignment describes the machine, not the tuning,
                             // so it must NOT rename the profile "Custom".
-                            changed.app(true);
                         }
+                    }
+                    if last {
+                        r.on_hover_text("The only sensor of this channel. Tick another sensor first.");
                     }
                     ui.label(RichText::new(s.value.map_or("     \u{2014}".into(), |v| format!("{v:>5.1}\u{b0}")))
                         .font(FontId::monospace(10.5))
@@ -443,4 +473,32 @@ pub fn draw(
         });
     });
     edited
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sensor(id: &str) -> SourceItem {
+        SourceItem { id: id.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_only_listed_sensor_is_locked() {
+        let (a, b) = (sensor("a"), sensor("b"));
+        let listed = [&a, &b];
+        let one = vec!["a".to_string()];
+        assert!(is_last_sensor(&one, &listed, "a"));
+        assert!(!is_last_sensor(&one, &listed, "b")); // not assigned: ticking is free
+        let two = vec!["a".to_string(), "b".to_string()];
+        assert!(!is_last_sensor(&two, &listed, "a"));
+        assert!(!is_last_sensor(&two, &listed, "b"));
+    }
+
+    #[test]
+    fn a_stale_id_is_not_another_sensor() {
+        let a = sensor("a");
+        let assigned = vec!["a".to_string(), "gone".to_string()];
+        assert!(is_last_sensor(&assigned, &[&a], "a"));
+    }
 }

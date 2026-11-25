@@ -105,6 +105,7 @@ fn main() -> eframe::Result {
                     .unwrap_or(0),
                 viewport: history::Viewport::default(),
                 drag_remainder: 0.0,
+                hint: None,
             }))
         }),
     );
@@ -141,6 +142,8 @@ struct App {
     viewport: history::Viewport,
     /// Sub-sample drag leftover, so a slow drag still pans.
     drag_remainder: f32,
+    /// Why the last edit was refused, and since when (shown for `HINT_SECONDS`).
+    hint: Option<(String, std::time::Instant)>,
 }
 
 /// Undo covers curve edits AND preset switches — a preset click overwrites
@@ -160,6 +163,40 @@ enum Edit {
 
 const UNDO_CAP: usize = 100;
 
+/// How long a refused-edit hint stays at the bottom of the window.
+const HINT_SECONDS: f32 = 7.0;
+
+impl App {
+    /// The refused-edit hint: an overlay pill at the bottom edge of the
+    /// window. An overlay, not a layout row, because the window sizes are
+    /// fixed; it takes no input. No fade: one scheduled repaint clears it.
+    fn draw_hint(&mut self, ctx: &Context) {
+        let Some((text, since)) = &self.hint else { return };
+        let left = HINT_SECONDS - since.elapsed().as_secs_f32();
+        if left <= 0.0 {
+            self.hint = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(left));
+        eframe::egui::Area::new(eframe::egui::Id::new("refused-edit-hint"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -26.0))
+            .order(eframe::egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(0x1a, 0x1a, 0x21))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(66)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .shadow(GLOW)
+                    .show(ui, |ui| {
+                        ui.set_max_width(620.0);
+                        ui.label(RichText::new(text).font(FontId::proportional(12.0)).color(TEXT));
+                    });
+            });
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Snapshot the shared state; the lock is held only for the copy.
@@ -173,7 +210,13 @@ impl eframe::App for App {
                 st.daemon_version.clone(),
             )
         };
-        self.selected = snap.selected;
+        // An empty channel list (no status yet, or a reply that did not parse)
+        // must not move the selection: the developer panel edits
+        // `self.selected`, and a silent jump to channel 0 once sent a click
+        // meant for the GPU channel to the CPU cooler.
+        if !snap.channels.is_empty() {
+            self.selected = snap.selected;
+        }
 
         // A second launch knocked on the instance lock: this window IS the
         // app now — unminimize and take focus.
@@ -323,6 +366,9 @@ impl eframe::App for App {
                                 },
                             );
                         }
+                        if let Some(text) = edited.hint.take() {
+                            self.hint = Some((text, std::time::Instant::now()));
+                        }
                         if edited.any {
                             // A TUNING edit renames the profile "Custom" and
                             // clears the preset highlight; app-level switches
@@ -337,6 +383,8 @@ impl eframe::App for App {
                     }
                 });
             });
+
+        self.draw_hint(ctx);
 
         // One push per frame at most, and only when something actually moved.
         if self.push_pending {

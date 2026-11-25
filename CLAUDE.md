@@ -380,6 +380,18 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   INSTANT APPLY, SOURCES (live temp/rpm per row, header exclusivity), REVIEW
   LOGGING, BACKEND. The averaging slider is a notch index (5 s steps to
   2 min, 30 s steps to 5 min).
+- **A channel keeps at least one temperature sensor.** The UI refuses to
+  untick the last sensor that the backend lists (a stale id does not count)
+  and shows why in a hint pill at the bottom of the window for 7 s: an
+  overlay, not a layout row, cleared by one scheduled repaint. Without a
+  sensor the channel releases its fans to automatic control. The daemon still
+  accepts an empty list (an old profile can have one) and auto-assign fills
+  it at the next start.
+- **The selection never follows an empty channel list.** A `status` reply
+  that does not parse gives no channels; resetting the selection to 0 then
+  sent a GPU-channel sensor click to the CPU cooler (2026-11-25). The status
+  `f64` fields read `null` back as NaN for the same reason
+  (`docs/lessons/json-nan-is-null.md`).
 - **Curve editing**: drag, double-click adds, right-click removes; whole °C
   and whole %, bands ≥ 1 °C, 2–12 points; commits on RELEASE so one drag is
   one undo entry. The hover crosshair follows the pointer freely on both axes
