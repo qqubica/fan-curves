@@ -210,13 +210,7 @@ impl eframe::App for App {
                 st.daemon_version.clone(),
             )
         };
-        // An empty channel list (no status yet, or a reply that did not parse)
-        // must not move the selection: the developer panel edits
-        // `self.selected`, and a silent jump to channel 0 once sent a click
-        // meant for the GPU channel to the CPU cooler.
-        if !snap.channels.is_empty() {
-            self.selected = snap.selected;
-        }
+        self.selected = snap.selected;
 
         // A second launch knocked on the instance lock: this window IS the
         // app now — unminimize and take focus.
@@ -431,7 +425,12 @@ pub struct Snapshot {
 
 impl Snapshot {
     fn from(st: &UiState, selected: usize) -> Self {
-        let selected = if st.channels.is_empty() { 0 } else { selected.min(st.channels.len() - 1) };
+        // An empty channel list (no status yet, or a reply that did not parse)
+        // must not move the selection. The developer panel and the curve
+        // editor both edit the selected channel, and a silent jump to channel
+        // 0 once sent a click meant for the GPU channel to the CPU cooler.
+        // Every use goes through `.get`, so a kept index is safe.
+        let selected = if st.channels.is_empty() { selected } else { selected.min(st.channels.len() - 1) };
         let ch = st.profile.as_ref().and_then(|p| p.channels.get(selected));
         Self {
             slew_up: ch.map_or(8.0, |c| c.slew_up_percent_per_sec),

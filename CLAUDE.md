@@ -387,9 +387,10 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   sensor the channel releases its fans to automatic control. The daemon still
   accepts an empty list (an old profile can have one) and auto-assign fills
   it at the next start.
-- **The selection never follows an empty channel list.** A `status` reply
-  that does not parse gives no channels; resetting the selection to 0 then
-  sent a GPU-channel sensor click to the CPU cooler (2026-11-25). The status
+- **The selection never follows an empty channel list** (`Snapshot::from`
+  keeps the index; every use goes through `.get`). A `status` reply that
+  does not parse gives no channels; resetting the selection to 0 then sent a
+  GPU-channel sensor click to the CPU cooler (2026-11-25). The status
   `f64` fields read `null` back as NaN for the same reason
   (`docs/lessons/json-nan-is-null.md`).
 - **Curve editing**: drag, double-click adds, right-click removes; whole °C
