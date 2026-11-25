@@ -7,6 +7,9 @@
 #                   directory, so the script only swaps the files and restarts
 #                   the tasks.
 #
+# Both also (re)create the per-user Start-menu shortcut "Fan Curves", which
+# opens the UI. Its icon is the one embedded in fan-ui.exe.
+#
 # Between the daemon's shutdown and its restart the fans are on the BIOS curve,
 # the same safe state as Pause. The profile in %APPDATA%\FanCurves is not touched.
 param([switch]$SkipBuild)
@@ -102,6 +105,17 @@ foreach ($file in $files) {
         }
     }
 }
+
+# Per-user Start-menu entry. Rewritten on every run, so it always points at
+# the install directory.
+$shortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Fan Curves.lnk'
+$ui = Join-Path $install 'fan-ui.exe'
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
+$shortcut.TargetPath = $ui
+$shortcut.WorkingDirectory = $install
+$shortcut.IconLocation = "$ui,0"
+$shortcut.Description = 'Fan Curves: MacBook-like fan control'
+$shortcut.Save()
 
 $daemon = Join-Path $install 'fan-daemon.exe'
 if ($elevated) {

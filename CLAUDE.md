@@ -35,7 +35,9 @@ History, journals and the documentation of removed parts live in
   `curve` (staircase), `filter` (the MacBook feel), `kick`, `probe`, `profile`,
   `engine` (the tick), `backend` (hardware trait), `sim` (thermal-plant
   simulation), `hwmon` (Linux sysfs backend), `history` (two-tier strip
-  history), `icon` (the app mark as pixels, shared by UI and tray).
+  history), `icon` (the app mark as pixels, shared by UI and tray, plus the
+  `.res` encoder that `fan-ui` and `fan-tray` `build.rs` include by path to
+  embed it as the executables' icon; MSVC links a `.res` directly, no `rc.exe`).
 - `crates/fan-daemon` — the resident process: tick loop, IPC server, telemetry
   log, autostart, and the Windows backends (`pawnio` + `nct6686` for the
   motherboard, `nvml` for NVIDIA GPU fans).
@@ -81,8 +83,10 @@ cargo run -p fan-daemon -- --sim --ticks 10  # headless simulation
 ## Install and deploy (Windows)
 
 `windows/install.ps1` builds the release binaries, stops the running stack,
-copies it into `%LOCALAPPDATA%\Programs\FanCurvesRust`, starts it and verifies
-that a non-simulated daemon answers.
+copies it into `%LOCALAPPDATA%\Programs\FanCurvesRust`, (re)creates the
+per-user Start-menu shortcut `Fan Curves.lnk` (opens `fan-ui.exe`, which
+carries the embedded icon), starts it and verifies that a non-simulated daemon
+answers.
 
 - **First install needs an elevated PowerShell** (registering the tasks).
   **Updates need no elevation**: the tasks already point at the install
