@@ -5,7 +5,7 @@
 //! Commands (read-only ones answer from the published view and never wait for
 //! a tick — see [`Shared::view`]):
 //!   {"cmd":"ping"}                     → version, backend, simulated
-//!   {"cmd":"status"}                   → applying, full_speed, fans_stopped, profile name, the latest tick's
+//!   {"cmd":"status"}                   → applying, fixed_speed, fans_stopped, profile name, the latest tick's
 //!                                        channel statuses, and per-channel history {first,total}
 //!                                        so a client knows how far behind its mirror is
 //!   {"cmd":"profile"}                  → the full profile (same schema as profile.json)
@@ -18,12 +18,13 @@
 //!   {"cmd":"update_profile","profile":…} → apply edited settings in place and save
 //!   {"cmd":"preset","name":"quiet"|"performance"} → adopt tuning, keep assignments
 //!   {"cmd":"apply"} / {"cmd":"pause"}  → start/stop writing PWM (pause = BIOS control)
-//!   {"cmd":"set_full_speed","enabled":true|false} → temporary 100% override
-//!   {"cmd":"toggle_full_speed"}        → atomically flip the temporary override
+//!   {"cmd":"set_fixed_speed","percent":1..100|null} → temporary fixed-speed override
+//!                                        (null = off; 100 = every discovered control;
+//!                                        below 100 only owned fans, ends itself at the stop guard)
 //!   {"cmd":"set_fans_stopped","enabled":true|false} → temporary 0% override of every
 //!                                        fan a channel owns (ends itself at the stop guard)
 //!   {"cmd":"toggle_fans_stopped"}      → atomically flip the temporary stop
-//!   (the four override commands reply with the actual full_speed and fans_stopped)
+//!   (the override commands reply with the actual fixed_speed (null = off) and fans_stopped)
 //!   {"cmd":"set_autostart","enabled":true|false} → register/remove the logon tasks
 //!   {"cmd":"shutdown"}                 → hand the headers back and exit
 //!
@@ -44,7 +45,7 @@ use serde_json::json;
 
 use fan_core::backend::SensorKind;
 use fan_core::history::ChannelHistory;
-use fan_core::{ChannelStatus, FanEngine, HardwareBackend as _, Profile};
+use fan_core::{ChannelStatus, FanEngine, GuardTrip, HardwareBackend as _, Profile};
 
 use crate::telemetry::TelemetryLog;
 use crate::Backend;
@@ -121,7 +122,7 @@ pub struct View {
     simulated: bool,
     backend: String,
     applying: bool,
-    full_speed: bool,
+    fixed_speed: Option<u8>,
     fans_stopped: bool,
     profile: Profile,
     sensors: Vec<serde_json::Value>,
@@ -154,7 +155,7 @@ impl View {
             simulated: hw.is_simulated(),
             backend: hw.description().to_string(),
             applying: engine.applying(),
-            full_speed: engine.full_speed(),
+            fixed_speed: engine.fixed_speed(),
             fans_stopped: engine.fans_stopped(),
             profile: engine.profile().clone(),
             sensors,
@@ -287,8 +288,11 @@ enum Request {
     Preset { name: String },
     Apply,
     Pause,
-    SetFullSpeed { enabled: bool },
-    ToggleFullSpeed,
+    /// `percent` null or missing turns the fixed speed off.
+    SetFixedSpeed {
+        #[serde(default)]
+        percent: Option<f64>,
+    },
     SetFansStopped { enabled: bool },
     ToggleFansStopped,
     Shutdown,
@@ -327,7 +331,7 @@ fn respond(line: &str, shared: &Shared) -> serde_json::Value {
             json!({
                 "ok": true,
                 "applying": view.applying,
-                "full_speed": view.full_speed,
+                "fixed_speed": view.fixed_speed,
                 "fans_stopped": view.fans_stopped,
                 "profile_name": view.profile.name,
                 "channels": *latest,
@@ -427,10 +431,16 @@ fn respond(line: &str, shared: &Shared) -> serde_json::Value {
             shared.telemetry.lock().unwrap().event("paused via IPC (headers to BIOS)");
             json!({ "ok": true })
         }
-        Request::SetFullSpeed { enabled } => set_override(shared, OverrideKind::FullSpeed, Some(enabled)),
-        Request::ToggleFullSpeed => set_override(shared, OverrideKind::FullSpeed, None),
-        Request::SetFansStopped { enabled } => set_override(shared, OverrideKind::Stop, Some(enabled)),
-        Request::ToggleFansStopped => set_override(shared, OverrideKind::Stop, None),
+        Request::SetFixedSpeed { percent: None } => set_override(shared, OverrideChange::Fixed(None)),
+        Request::SetFixedSpeed { percent: Some(p) } => {
+            let p = p.round();
+            if !(1.0..=100.0).contains(&p) {
+                return json!({ "ok": false, "error": "percent must be 1 to 100, or null for off" });
+            }
+            set_override(shared, OverrideChange::Fixed(Some(p as u8)))
+        }
+        Request::SetFansStopped { enabled } => set_override(shared, OverrideChange::Stop(Some(enabled))),
+        Request::ToggleFansStopped => set_override(shared, OverrideChange::Stop(None)),
         Request::SetAutostart { enabled } => {
             #[cfg(windows)]
             {
@@ -470,44 +480,48 @@ fn respond(line: &str, shared: &Shared) -> serde_json::Value {
 }
 
 #[derive(Clone, Copy)]
-enum OverrideKind {
-    FullSpeed,
-    Stop,
+enum OverrideChange {
+    /// `Some(percent)` sets the fixed speed, `None` turns it off.
+    Fixed(Option<u8>),
+    /// On (`Some(true)`), off (`Some(false)`), or flip (`None`).
+    Stop(Option<bool>),
 }
 
-/// Turn an override on (`Some(true)`), off (`Some(false)`), or flip it
-/// (`None`). The flip is decided under the engine lock, so rapid toggles
-/// cannot act on a stale state. The reply carries the engine's ACTUAL state:
-/// one override replaces the other, and the stop guard can refuse a stop.
-fn set_override(shared: &Shared, kind: OverrideKind, enabled: Option<bool>) -> serde_json::Value {
+/// Change an override. A stop flip is decided under the engine lock, so rapid
+/// toggles cannot act on a stale state. The reply carries the engine's ACTUAL
+/// state: one override replaces the other, and the stop guard can refuse a
+/// stop or a slow fixed speed.
+fn set_override(shared: &Shared, change: OverrideChange) -> serde_json::Value {
     let mut engine = shared.engine.lock().unwrap();
-    let (name, enabled) = match kind {
-        OverrideKind::FullSpeed => {
-            let on = enabled.unwrap_or(!engine.full_speed());
-            engine.set_full_speed(on);
-            ("full speed", on)
+    let event = match change {
+        OverrideChange::Fixed(percent) => {
+            engine.set_fixed_speed(percent);
+            match percent {
+                Some(p) => format!("fixed speed {p}% via IPC"),
+                None => "fixed speed disabled via IPC".to_string(),
+            }
         }
-        OverrideKind::Stop => {
+        OverrideChange::Stop(enabled) => {
             let on = enabled.unwrap_or(!engine.fans_stopped());
             engine.set_fans_stopped(on);
-            ("fan stop", on)
+            format!("fan stop {} via IPC", if on { "enabled" } else { "disabled" })
         }
     };
-    let (full_speed, fans_stopped) = (engine.full_speed(), engine.fans_stopped());
-    let trip = engine.take_stop_guard_trip();
+    let (fixed_speed, fans_stopped) = (engine.fixed_speed(), engine.fans_stopped());
+    let trip = engine.take_guard_trip();
     shared.publish(&engine);
     drop(engine);
     let mut telemetry = shared.telemetry.lock().unwrap();
-    telemetry.event(&format!("{name} {} via IPC", if enabled { "enabled" } else { "disabled" }));
+    telemetry.event(&event);
     if let Some(trip) = trip {
-        telemetry.event(&stop_guard_message(&trip));
+        telemetry.event(&guard_message(&trip));
     }
-    json!({ "ok": true, "full_speed": full_speed, "fans_stopped": fans_stopped })
+    json!({ "ok": true, "fixed_speed": fixed_speed, "fans_stopped": fans_stopped })
 }
 
-/// The behavior-log line for a stop the guard ended or refused.
-pub fn stop_guard_message((channel, temp): &(String, f64)) -> String {
-    format!("fan stop ended: {channel} reached {temp:.1}°C (stop guard)")
+/// The behavior-log line for an override the stop guard ended or refused.
+pub fn guard_message(trip: &GuardTrip) -> String {
+    format!("{} ended: {} reached {:.1}°C (stop guard)", trip.what, trip.channel, trip.temp_c)
 }
 
 fn save_if_allowed(shared: &Shared, profile: &Profile) -> bool {
@@ -584,33 +598,40 @@ mod tests {
     }
 
     #[test]
-    fn full_speed_status_and_pause_round_trip() {
+    fn fixed_speed_status_and_pause_round_trip() {
         let shared = test_shared();
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["full_speed"], false);
-        assert_eq!(respond(r#"{"cmd":"set_full_speed","enabled":true}"#, &shared)["ok"], true);
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["full_speed"], true);
+        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], json!(null));
+        assert_eq!(respond(r#"{"cmd":"set_fixed_speed","percent":100}"#, &shared)["fixed_speed"], 100);
+        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], 100);
+        assert_eq!(respond(r#"{"cmd":"set_fixed_speed","percent":44.6}"#, &shared)["fixed_speed"], 45);
+        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], 45);
         assert_eq!(respond(r#"{"cmd":"pause"}"#, &shared)["ok"], true);
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["full_speed"], false);
+        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], json!(null));
     }
 
     #[test]
-    fn rapid_full_speed_toggles_use_current_daemon_state() {
+    fn fixed_speed_off_and_out_of_range() {
         let shared = test_shared();
-        assert_eq!(respond(r#"{"cmd":"toggle_full_speed"}"#, &shared)["full_speed"], true);
-        assert_eq!(respond(r#"{"cmd":"toggle_full_speed"}"#, &shared)["full_speed"], false);
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["full_speed"], false);
+        respond(r#"{"cmd":"set_fixed_speed","percent":60}"#, &shared);
+        assert_eq!(respond(r#"{"cmd":"set_fixed_speed","percent":null}"#, &shared)["fixed_speed"], json!(null));
+        respond(r#"{"cmd":"set_fixed_speed","percent":60}"#, &shared);
+        assert_eq!(respond(r#"{"cmd":"set_fixed_speed"}"#, &shared)["fixed_speed"], json!(null));
+        for bad in [r#"{"cmd":"set_fixed_speed","percent":0}"#, r#"{"cmd":"set_fixed_speed","percent":101}"#] {
+            assert_eq!(respond(bad, &shared)["ok"], false);
+        }
+        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], json!(null));
     }
 
     #[test]
     fn fans_stopped_round_trip_reports_both_overrides() {
         let shared = test_shared();
         assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fans_stopped"], false);
-        let r = respond(r#"{"cmd":"toggle_full_speed"}"#, &shared);
-        assert_eq!((r["full_speed"].clone(), r["fans_stopped"].clone()), (json!(true), json!(false)));
+        let r = respond(r#"{"cmd":"set_fixed_speed","percent":100}"#, &shared);
+        assert_eq!((r["fixed_speed"].clone(), r["fans_stopped"].clone()), (json!(100), json!(false)));
         let r = respond(r#"{"cmd":"toggle_fans_stopped"}"#, &shared);
-        assert_eq!((r["full_speed"].clone(), r["fans_stopped"].clone()), (json!(false), json!(true)));
+        assert_eq!((r["fixed_speed"].clone(), r["fans_stopped"].clone()), (json!(null), json!(true)));
         let status = respond(r#"{"cmd":"status"}"#, &shared);
-        assert_eq!((status["full_speed"].clone(), status["fans_stopped"].clone()), (json!(false), json!(true)));
+        assert_eq!((status["fixed_speed"].clone(), status["fans_stopped"].clone()), (json!(null), json!(true)));
         assert_eq!(respond(r#"{"cmd":"set_fans_stopped","enabled":false}"#, &shared)["fans_stopped"], false);
         respond(r#"{"cmd":"toggle_fans_stopped"}"#, &shared);
         respond(r#"{"cmd":"pause"}"#, &shared);

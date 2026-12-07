@@ -472,7 +472,7 @@ fn describe(s: &ChannelStatus) -> String {
         OutputReason::MinFloor => format!("safety floor (curve asks {:.0}%)", s.reason_level),
         OutputReason::IdleKick => "idle kick".into(),
         OutputReason::StopProbe => "stop probe (trial stop)".into(),
-        OutputReason::FullSpeed => "full speed override".into(),
+        OutputReason::FixedSpeed => format!("fixed speed override ({:.0}%)", s.output_percent),
         OutputReason::FansStopped => "fans stopped override".into(),
         OutputReason::None => String::new(),
     }
@@ -701,15 +701,15 @@ fn main() {
 
     while !shared.stop.load(Ordering::SeqCst) {
         let now = start.elapsed().as_secs_f64();
-        let (statuses, profile_snapshot, telemetry_on, stop_trip) = {
+        let (statuses, profile_snapshot, telemetry_on, guard_trip) = {
             let mut engine = shared.engine.lock().unwrap();
             let statuses = engine.tick(now);
             shared.publish(&engine);
-            let stop_trip = engine.take_stop_guard_trip();
-            (statuses, engine.profile().clone(), engine.profile().telemetry_logging_enabled, stop_trip)
+            let guard_trip = engine.take_guard_trip();
+            (statuses, engine.profile().clone(), engine.profile().telemetry_logging_enabled, guard_trip)
         };
-        if let Some(trip) = stop_trip {
-            let message = ipc::stop_guard_message(&trip);
+        if let Some(trip) = guard_trip {
+            let message = ipc::guard_message(&trip);
             println!("[{now:8.1}s] {message}");
             shared.telemetry.lock().unwrap().event(&message);
         }

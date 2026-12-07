@@ -1118,3 +1118,12 @@ Kuba: "This is your repository. Clean it up. Don't keep backward compatibility."
   case 20 %) with nothing managing them for 12 minutes until it was restarted
   by hand. `start-daemon.vbs` now restarts the daemon after a crash; see
   `docs/lessons/daemon-crash-restart.md`.
+
+## 2026-12-07 — the full-speed button became a fixed-speed slider
+
+Kuba asked to replace "Run all fans at full speed" with a "Run all fans at
+N% speed" slider. The IPC commands `set_full_speed` and `toggle_full_speed`
+and the status field `full_speed` were replaced by `set_fixed_speed` and
+`fixed_speed`; the telemetry reason `FullSpeed` became `FixedSpeed`. At
+100 % the behavior is the old full speed. Below 100 % the override takes the
+fan stop's scope and guard (`docs/lessons/fixed-speed-override.md`).

@@ -181,11 +181,16 @@ answers.
   fingerprint sends every filter a one-shot `apply_now()`: no hold, no
   hysteresis carry-over, no slew. The averaging window is never reset — it is
   evidence, not a setting.
-- **Full-speed override**: a temporary daemon state driving EVERY discovered
-  control at 100 %, including unassigned ones, even while paused or without a
-  valid sensor. Not stored in the profile; turning it off releases the
+- **Fixed-speed override**: a temporary daemon state that holds the fans at
+  one whole percent (1–100; the UI slider offers 10–100 in 5 % steps). Not
+  stored in the profile; works while paused; turning it off releases the
   controls and the next tick resumes curves only if they were applying
-  before. Pause and shutdown cancel it (`docs/lessons/full-speed-override.md`).
+  before. **At 100 %** it drives EVERY discovered control, including
+  unassigned ones and channels without a valid sensor, with no guard
+  (nothing cools more). **Below 100 %** it has the fan stop's scope and
+  guard (next item): only controls a channel owns, while that channel has a
+  temperature, and the stop guard ends it. A change of percent rewrites the
+  controls with no release in between (`docs/lessons/fixed-speed-override.md`).
 - **Fan-stop override**: the same kind of temporary state, but 0 % and only
   on controls that a channel owns, while that channel has a temperature.
   Unassigned headers (a pump can sit there) and channels without a reading
@@ -193,7 +198,7 @@ answers.
   below), so they do not stop and are not reported as stopped. Works while paused. The averaging windows keep running. The stop
   guard ends it when any channel's RAW temperature reaches
   `StopProbeMaxTempC`, capped at `STOP_ALL_MAX_TEMP_C` (80 °C); the trip is
-  a behavior-log line. Full speed and fan stop replace each other; pause and
+  a behavior-log line. Fixed speed and fan stop replace each other; pause and
   shutdown cancel both (`docs/lessons/fan-stop-override.md`).
 - **A fan header belongs to exactly ONE channel.** A header obeys one PWM
   value; with the same id on two channels the last writer silently wins every
@@ -240,8 +245,8 @@ Changing them orphans every saved assignment; manual ones do not come back.
 - **IPC**: local socket `fan-curves-daemon.sock` (named pipe on Windows),
   line-delimited JSON, one request line → one reply line. Commands: `ping`,
   `status`, `profile`, `inventory`, `history`, `clear_history`,
-  `update_profile`, `preset`, `apply`, `pause`, `set_full_speed`,
-  `toggle_full_speed`, `set_fans_stopped`, `toggle_fans_stopped`,
+  `update_profile`, `preset`, `apply`, `pause`, `set_fixed_speed`
+  (`"percent"`: 1–100, or null for off), `set_fans_stopped`, `toggle_fans_stopped`,
   `set_autostart`, `shutdown` (list with reply shapes at
   the top of `ipc.rs`).
 - **Read-only commands never take the engine lock.** A tick holds it through
@@ -364,8 +369,8 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   dots). The edge glow on cards is white, never amber.
 - **Layout `252 | * | 300`**: sidebar (hero label, hero numeral of the
   selected channel's rolling average, status chip, PROFILE, preset cards,
-  Pause, Developer Mode, full-speed and stop-the-fans buttons (developer
-  mode only), "Start with Windows", footer);
+  Pause, Developer Mode, the fixed-speed slider and the stop-the-fans button
+  (developer mode only), "Start with Windows", footer);
   middle = ONE card holding the segmented channel header, detail line, curve,
   hint and history strip; developer panel on the RIGHT as ONE card. No
   per-group boxes, no in-app title row (the OS caption carries icon and
@@ -409,11 +414,15 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   channel tabs; hover shows the whole line.
 - **Why-chip**: explains, in the chart corner, why the commanded % differs
   from the curve's level (ramp, step-down hold with countdown, hysteresis,
-  zero snap, safety floor, idle kick, stop probe, full speed, fans stopped).
-- **Full-speed button**: shows each click immediately from the parity of
+  zero snap, safety floor, idle kick, stop probe, fixed speed, fans stopped).
+- **Fixed-speed slider** ("Run all fans at N% speed"): the left end is off.
+  It sends an explicit `set_fixed_speed` on RELEASE, never per drag frame
+  (each command holds the engine lock through the EC writes). Until the
+  daemon answers, it shows the value sent, so a status poll cannot pull it
+  back. **Stop button**: shows each click immediately from the parity of
   unacknowledged toggles, then reconciles with the daemon's reply; the daemon
   toggle stays atomic. Never run a status/inventory poll between queued
-  toggle clicks.
+  override commands.
 - **History strip**: 10-minute window of average (bright), raw (faint
   dashed) and commanded % (dim + under-fill); wheel ≈ 1 min/notch (Shift
   10×), drag pans, double-click or LIVE returns to now. The viewport anchors

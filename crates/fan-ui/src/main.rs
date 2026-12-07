@@ -18,7 +18,7 @@ use fan_core::history;
 
 use eframe::egui::{
     Align2, Button, CentralPanel, Checkbox, Color32, Context, CornerRadius, FontId, Frame, Margin,
-    RichText, Sense, Stroke, Vec2, ViewportBuilder,
+    RichText, Sense, Slider, Stroke, Vec2, ViewportBuilder,
 };
 use fan_core::{ChannelStatus, OutputReason};
 
@@ -106,6 +106,7 @@ fn main() -> eframe::Result {
                 viewport: history::Viewport::default(),
                 drag_remainder: 0.0,
                 hint: None,
+                fixed_drag: None,
             }))
         }),
     );
@@ -144,6 +145,24 @@ struct App {
     drag_remainder: f32,
     /// Why the last edit was refused, and since when (shown for `HINT_SECONDS`).
     hint: Option<(String, std::time::Instant)>,
+    /// The fixed-speed slider's notch while the pointer holds it. The value
+    /// goes to the daemon on release: every command holds the engine lock
+    /// through the EC writes, so one per drag frame would queue up.
+    fixed_drag: Option<usize>,
+}
+
+/// Fixed-speed slider notches: 0 is off, 1 to 19 are 10 % to 100 % in 5 %
+/// steps. It starts at 10 %, because 0 % belongs to "Stop the fans" (and a
+/// GPU fan at 0 % is driver automatic).
+const FIXED_MAX_NOTCH: usize = 19;
+
+fn fixed_notch_to_percent(notch: usize) -> Option<u8> {
+    (notch > 0).then(|| (5 + 5 * notch.min(FIXED_MAX_NOTCH)) as u8)
+}
+
+/// The nearest notch; a percent set from the command line can fall between.
+fn fixed_percent_to_notch(percent: Option<u8>) -> usize {
+    percent.map_or(0, |p| (usize::from(p).clamp(10, 100) + 2) / 5 - 1)
 }
 
 /// Undo covers curve edits AND preset switches — a preset click overwrites
@@ -167,6 +186,56 @@ const UNDO_CAP: usize = 100;
 const HINT_SECONDS: f32 = 7.0;
 
 impl App {
+    /// "Run all fans at N% speed": a slider whose left end is off. It shows
+    /// the dragged notch while the pointer holds it, then the value sent,
+    /// then what the daemon reports.
+    fn fixed_speed_slider(&mut self, ui: &mut eframe::egui::Ui, snap: &Snapshot) {
+        Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin { left: 4, right: 4, top: 8, bottom: 6 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let shown = match self.fixed_drag {
+                    Some(notch) => fixed_notch_to_percent(notch),
+                    None => snap.fixed_speed,
+                };
+                let text = match shown {
+                    Some(p) => format!("Run all fans at {p}% speed"),
+                    None => "Run all fans at a fixed speed: off".to_string(),
+                };
+                ui.label(RichText::new(text).font(FontId::proportional(12.0)).color(TEXT));
+                ui.add_space(2.0);
+                // The label lines up with the button captions above; the
+                // track gets a little more room so the knob clears the edge.
+                let mut notch = self.fixed_drag.unwrap_or(fixed_percent_to_notch(snap.fixed_speed));
+                let r = ui
+                    .horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.spacing_mut().slider_width = ui.available_width() - 4.0;
+                        ui.add_enabled(snap.connected, Slider::new(&mut notch, 0..=FIXED_MAX_NOTCH).show_value(false))
+                    })
+                    .inner;
+                if r.changed() {
+                    self.fixed_drag = Some(notch);
+                }
+                // Send on release; a keyboard step has no pointer down and
+                // goes at once.
+                if let Some(notch) = self.fixed_drag.filter(|_| !r.is_pointer_button_down_on()) {
+                    self.fixed_drag = None;
+                    let percent = fixed_notch_to_percent(notch);
+                    if percent != snap.fixed_speed {
+                        self.link.set_fixed_speed(ui.ctx(), percent);
+                    }
+                }
+                r.on_hover_text(format!(
+                    "Temporarily hold the fans at one speed. Slide fully left to turn it off and                      restore curves or firmware control. At 100%, every detected fan header runs                      at full speed. Below 100%, only fans that a channel drives and that have a                      temperature reading follow the slider; headers in no channel stay on the BIOS                      curve, and the override ends by itself when any channel reaches the trial-stop                      temperature limit (at most {:.0} °C).",
+                    fan_core::STOP_ALL_MAX_TEMP_C
+                ));
+            });
+    }
+
     /// The refused-edit hint: an overlay pill at the bottom edge of the
     /// window. An overlay, not a layout row, because the window sizes are
     /// fixed; it takes no input. No fade: one scheduled repaint clears it.
@@ -395,8 +464,8 @@ pub struct Snapshot {
     pub connected: bool,
     pub daemon_version: String,
     pub applying: bool,
-    pub full_speed: bool,
-    pub full_speed_pending: bool,
+    pub fixed_speed: Option<u8>,
+    pub fixed_speed_pending: bool,
     pub fans_stopped: bool,
     pub fans_stopped_pending: bool,
     pub read_only: bool,
@@ -446,8 +515,8 @@ impl Snapshot {
             connected: st.connected,
             daemon_version: st.daemon_version.clone(),
             applying: st.applying,
-            full_speed: st.displayed_overrides().0,
-            full_speed_pending: st.pending_full_speed_toggles != 0,
+            fixed_speed: st.displayed_overrides().0,
+            fixed_speed_pending: st.pending_fixed_speed != 0,
             fans_stopped: st.displayed_overrides().1,
             fans_stopped_pending: st.pending_stop_toggles != 0,
             read_only: st.read_only,
@@ -681,17 +750,17 @@ impl App {
         // Status chip: pill + dot, the dot amber only while genuinely live.
         let (dot, text) = if !snap.connected {
             (FAINT, "Daemon not running".to_string())
-        } else if snap.full_speed_pending || snap.fans_stopped_pending {
-            let text = if snap.full_speed {
-                "Setting all fans to full speed…"
+        } else if snap.fixed_speed_pending || snap.fans_stopped_pending {
+            let text = if let Some(p) = snap.fixed_speed {
+                format!("Setting all fans to {p}%…")
             } else if snap.fans_stopped {
-                "Stopping the fans…"
+                "Stopping the fans…".to_string()
             } else {
-                "Restoring fan control…"
+                "Restoring fan control…".to_string()
             };
-            (AMBER, text.to_string())
-        } else if snap.full_speed {
-            (AMBER, "Full speed — all fans at 100%".to_string())
+            (AMBER, text)
+        } else if let Some(p) = snap.fixed_speed.filter(|_| ch.is_some_and(|c| c.reason == OutputReason::FixedSpeed)) {
+            (AMBER, format!("Fixed speed — all fans at {p}%"))
         } else if snap.fans_stopped && ch.is_some_and(|c| c.reason == OutputReason::FansStopped) {
             (AMBER, "Fans stopped — override".to_string())
         } else if !snap.applying {
@@ -786,21 +855,7 @@ impl App {
 
         if self.dev {
             ui.add_space(8.0);
-            let full_speed_button = Button::new(
-                RichText::new(if snap.full_speed { "Full speed: ON" } else { "Run all fans at full speed" })
-                    .font(FontId::proportional(12.0))
-                    .color(if snap.full_speed { Color32::from_rgb(0x0b, 0x0b, 0x0e) } else { TEXT }),
-            )
-            .fill(if snap.full_speed { Color32::from_white_alpha(235) } else { CARD })
-            .stroke(Stroke::new(1.0_f32, HAIRLINE))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(ui.available_width(), 34.0));
-            if ui.add_enabled(snap.connected, full_speed_button)
-                .on_hover_text("Temporarily run every detected fan control at 100%. Turn off to restore curves or firmware control.")
-                .clicked()
-            {
-                self.link.toggle_full_speed(ui.ctx());
-            }
+            self.fixed_speed_slider(ui, snap);
 
             ui.add_space(8.0);
             let stop_button = Button::new(
@@ -1127,7 +1182,7 @@ pub fn describe(s: &ChannelStatus) -> String {
         OutputReason::MinFloor => format!("safety floor (curve asks {:.0}%)", s.reason_level),
         OutputReason::IdleKick => "idle kick".into(),
         OutputReason::StopProbe => "trial stop — is this fan needed?".into(),
-        OutputReason::FullSpeed => "full speed override".into(),
+        OutputReason::FixedSpeed => format!("fixed speed override ({:.0}%)", s.output_percent),
         OutputReason::FansStopped => "fans stopped override".into(),
         OutputReason::None => String::new(),
     }
@@ -1141,7 +1196,36 @@ pub fn micro(painter: &Painter, pos: eframe::egui::Pos2, anchor: Align2, text: &
 
 #[cfg(test)]
 mod tests {
-    use super::rpm_line;
+    use super::{fixed_notch_to_percent, fixed_percent_to_notch, rpm_line, FIXED_MAX_NOTCH};
+    use crate::client::UiState;
+
+    #[test]
+    fn fixed_speed_notches_round_trip() {
+        assert_eq!(fixed_notch_to_percent(0), None);
+        assert_eq!(fixed_notch_to_percent(1), Some(10));
+        assert_eq!(fixed_notch_to_percent(FIXED_MAX_NOTCH), Some(100));
+        for n in 0..=FIXED_MAX_NOTCH {
+            assert_eq!(fixed_percent_to_notch(fixed_notch_to_percent(n)), n);
+        }
+        assert_eq!(fixed_percent_to_notch(Some(3)), 1, "below the slider: nearest notch");
+        assert_eq!(fixed_percent_to_notch(Some(63)), 12, "between notches: 65 %");
+    }
+
+    #[test]
+    fn displayed_overrides_follow_the_last_change() {
+        let mut st = UiState { fixed_speed: Some(40), ..Default::default() };
+        assert_eq!(st.displayed_overrides(), (Some(40), false));
+        // A sent value shows until the daemon answers, whatever a poll says.
+        st.pending_fixed_speed = 1;
+        st.requested_fixed_speed = None;
+        assert_eq!(st.displayed_overrides(), (None, false));
+        st.requested_fixed_speed = Some(70);
+        st.pending_stop_toggles = 1;
+        st.last_click_was_stop = true;
+        assert_eq!(st.displayed_overrides(), (None, true));
+        st.last_click_was_stop = false;
+        assert_eq!(st.displayed_overrides(), (Some(70), false));
+    }
 
     #[test]
     fn rpm_line_lists_every_header() {

@@ -59,13 +59,18 @@ pub struct UiState {
     pub connected: bool,
     pub daemon_version: String,
     pub applying: bool,
-    pub full_speed: bool,
+    /// The fixed-speed override's percent; `None` is off.
+    pub fixed_speed: Option<u8>,
     pub fans_stopped: bool,
-    /// Clicks sent to the daemon but not yet acknowledged. The daemon remains
-    /// authoritative; their parity only predicts the button's next state.
-    pub pending_full_speed_toggles: usize,
+    /// Fixed-speed settings sent to the daemon but not yet acknowledged, and
+    /// the last one sent. The slider shows that one until the daemon answers,
+    /// so a status poll cannot pull it back.
+    pub pending_fixed_speed: usize,
+    pub requested_fixed_speed: Option<u8>,
+    /// Stop clicks sent to the daemon but not yet acknowledged. The daemon
+    /// remains authoritative; their parity only predicts the button's next state.
     pub pending_stop_toggles: usize,
-    /// The override the user clicked last. The two overrides replace each
+    /// The override the user changed last. The two overrides replace each
     /// other, so when both predictions say "on", this one wins.
     pub last_click_was_stop: bool,
     pub profile_name: String,
@@ -87,7 +92,8 @@ pub enum Cmd {
     Preset(&'static str),
     Apply,
     Pause,
-    ToggleFullSpeed,
+    /// `Some(percent)` or `None` for off.
+    SetFixedSpeed(Option<u8>),
     ToggleFansStopped,
     /// Push edited settings; applied in place so engine state survives.
     Update(Box<Profile>),
@@ -102,28 +108,30 @@ pub struct Link {
 }
 
 impl Link {
+    /// Show the slider's value immediately; the worker reconciles the
+    /// daemon's answer when the hardware writes complete. An explicit value,
+    /// not a toggle: the slider states the intent, so a stale poll cannot
+    /// turn it into the wrong command.
+    pub fn set_fixed_speed(&self, ctx: &eframe::egui::Context, percent: Option<u8>) {
+        let mut st = self.state.lock().unwrap();
+        if self.tx.send(Cmd::SetFixedSpeed(percent)).is_ok() {
+            st.pending_fixed_speed += 1;
+            st.requested_fixed_speed = percent;
+            st.last_click_was_stop = false;
+        }
+        drop(st);
+        ctx.request_repaint();
+    }
+
     /// Show the click immediately, while the worker keeps the daemon toggle
     /// atomic and reconciles its answer when the hardware write completes.
-    pub fn toggle_full_speed(&self, ctx: &eframe::egui::Context) {
-        self.toggle_override(ctx, false);
-    }
-
     pub fn toggle_fans_stopped(&self, ctx: &eframe::egui::Context) {
-        self.toggle_override(ctx, true);
-    }
-
-    fn toggle_override(&self, ctx: &eframe::egui::Context, stop: bool) {
         let mut st = self.state.lock().unwrap();
-        let (counter, cmd) = if stop {
-            (&mut st.pending_stop_toggles, Cmd::ToggleFansStopped)
+        st.pending_stop_toggles += 1;
+        if self.tx.send(Cmd::ToggleFansStopped).is_err() {
+            st.pending_stop_toggles -= 1;
         } else {
-            (&mut st.pending_full_speed_toggles, Cmd::ToggleFullSpeed)
-        };
-        *counter += 1;
-        if self.tx.send(cmd).is_err() {
-            *counter -= 1;
-        } else {
-            st.last_click_was_stop = stop;
+            st.last_click_was_stop = true;
         }
         drop(st);
         ctx.request_repaint();
@@ -131,16 +139,22 @@ impl Link {
 }
 
 impl UiState {
-    /// (full speed, fans stopped) as the button should show them now.
-    pub fn displayed_overrides(&self) -> (bool, bool) {
-        let full = self.full_speed ^ !self.pending_full_speed_toggles.is_multiple_of(2);
+    /// (fixed speed, fans stopped) as the controls should show them now.
+    pub fn displayed_overrides(&self) -> (Option<u8>, bool) {
+        let fixed = if self.pending_fixed_speed > 0 { self.requested_fixed_speed } else { self.fixed_speed };
         let stop = self.fans_stopped ^ !self.pending_stop_toggles.is_multiple_of(2);
-        if full && stop {
-            (!self.last_click_was_stop, self.last_click_was_stop)
-        } else {
-            (full, stop)
+        match (fixed, stop) {
+            (Some(_), true) if self.last_click_was_stop => (None, true),
+            (Some(p), true) => (Some(p), false),
+            other => other,
         }
     }
+}
+
+/// The `fixed_speed` field of a status or override reply: a percent, or
+/// null for off.
+fn fixed_speed_of(reply: &Value) -> Option<u8> {
+    reply["fixed_speed"].as_u64().map(|p| p.min(100) as u8)
 }
 
 pub fn start(ctx: eframe::egui::Context, sim: bool) -> Link {
@@ -241,27 +255,26 @@ fn worker(ctx: eframe::egui::Context, state: Arc<Mutex<UiState>>, rx: Receiver<C
                 let refresh_inventory =
                     matches!(cmd, Cmd::SetAutostart(_));
                 let clear_history = matches!(cmd, Cmd::ClearHistory);
-                let full_speed_toggle = matches!(cmd, Cmd::ToggleFullSpeed);
+                let fixed_speed_set = matches!(cmd, Cmd::SetFixedSpeed(_));
                 let stop_toggle = matches!(cmd, Cmd::ToggleFansStopped);
                 let request = match cmd {
                     Cmd::Preset(name) => json!({"cmd": "preset", "name": name}),
                     Cmd::Apply => json!({"cmd": "apply"}),
                     Cmd::Pause => json!({"cmd": "pause"}),
-                    Cmd::ToggleFullSpeed => json!({"cmd": "toggle_full_speed"}),
+                    Cmd::SetFixedSpeed(percent) => json!({"cmd": "set_fixed_speed", "percent": percent}),
                     Cmd::ToggleFansStopped => json!({"cmd": "toggle_fans_stopped"}),
                     Cmd::Update(profile) => json!({"cmd": "update_profile", "profile": profile}),
                     Cmd::SetAutostart(on) => json!({"cmd": "set_autostart", "enabled": on}),
                     Cmd::ClearHistory => json!({"cmd": "clear_history"}),
                 };
                 let reply = run_call(&mut conn, &state, request);
-                if full_speed_toggle || stop_toggle {
+                if fixed_speed_set || stop_toggle {
                     // Either reply carries both overrides: one replaces the
-                    // other, and the stop guard can refuse a stop.
+                    // other, and the stop guard can refuse a stop or a slow
+                    // fixed speed.
                     let mut st = state.lock().unwrap();
-                    if let Some(r) = reply.as_ref() {
-                        if let Some(on) = r["full_speed"].as_bool() {
-                            st.full_speed = on;
-                        }
+                    if let Some(r) = reply.as_ref().filter(|r| r["ok"].as_bool() == Some(true)) {
+                        st.fixed_speed = fixed_speed_of(r);
                         if let Some(on) = r["fans_stopped"].as_bool() {
                             st.fans_stopped = on;
                         }
@@ -269,7 +282,7 @@ fn worker(ctx: eframe::egui::Context, state: Arc<Mutex<UiState>>, rx: Receiver<C
                     let counter = if stop_toggle {
                         &mut st.pending_stop_toggles
                     } else {
-                        &mut st.pending_full_speed_toggles
+                        &mut st.pending_fixed_speed
                     };
                     *counter = counter.saturating_sub(1);
                     drop(st);
@@ -293,7 +306,7 @@ fn worker(ctx: eframe::egui::Context, state: Arc<Mutex<UiState>>, rx: Receiver<C
                 // The toggle reply already contains its authoritative state.
                 // Do not queue another hardware inventory read ahead of a
                 // second click; the regular poll will refresh channel data.
-                if !full_speed_toggle && !stop_toggle {
+                if !fixed_speed_set && !stop_toggle {
                     poll_status(&ctx, &mut conn, &state, &mut synced);
                 }
             }
@@ -400,7 +413,7 @@ fn poll_status(
 fn apply_status(st: &mut UiState, reply: &Value, channels: &[ChannelStatus], inventory: Option<Value>) {
     apply_inventory_reply(st, inventory);
     st.applying = reply["applying"].as_bool().unwrap_or(false);
-    st.full_speed = reply["full_speed"].as_bool().unwrap_or(false);
+    st.fixed_speed = fixed_speed_of(reply);
     st.fans_stopped = reply["fans_stopped"].as_bool().unwrap_or(false);
     if let Some(name) = reply["profile_name"].as_str() {
         st.profile_name = name.to_string();

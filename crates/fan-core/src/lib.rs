@@ -32,7 +32,7 @@ pub fn ipc_socket_name() -> String {
     std::env::var("FAN_CURVES_SOCKET").unwrap_or_else(|_| "fan-curves-daemon.sock".into())
 }
 pub use curve::{CurvePoint, FanCurve};
-pub use engine::{ChannelStatus, FanEngine, OutputReason, STOP_ALL_MAX_TEMP_C};
+pub use engine::{ChannelStatus, FanEngine, GuardTrip, OutputReason, STOP_ALL_MAX_TEMP_C};
 pub use filter::ResponseFilter;
 pub use kick::IdleKick;
 pub use probe::StopProbe;

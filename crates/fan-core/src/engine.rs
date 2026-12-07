@@ -22,7 +22,7 @@ pub enum OutputReason {
     MinFloor,     // channel min_percent overrides a lower curve level
     IdleKick,     // stopped fan briefly spun up by the idle kick
     StopProbe,    // trial stop — fan held at 0 to see if it is needed at all
-    FullSpeed,    // temporary developer override
+    FixedSpeed,   // temporary developer override: fans at one fixed %
     FansStopped,  // temporary developer override: every guarded fan at 0
 }
 
@@ -39,7 +39,7 @@ impl std::fmt::Display for OutputReason {
             OutputReason::MinFloor => "MinFloor",
             OutputReason::IdleKick => "IdleKick",
             OutputReason::StopProbe => "StopProbe",
-            OutputReason::FullSpeed => "FullSpeed",
+            OutputReason::FixedSpeed => "FixedSpeed",
             OutputReason::FansStopped => "FansStopped",
         })
     }
@@ -84,16 +84,28 @@ fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Override {
     None,
-    /// Every discovered control at 100 %.
-    FullSpeed,
+    /// Fans at one whole percent (1 to 100). At 100, every discovered
+    /// control. Below 100, the same scope and guard as `Stop`: a slow fixed
+    /// speed can starve a pump or hold a loaded CPU's fans low.
+    Fixed(u8),
     /// Every control a channel owns at 0 %, while the channel has a
     /// temperature and every channel stays below the stop guard.
     Stop,
 }
 
-/// The stop override never holds fans off at or above this temperature, even
-/// when `StopProbeMaxTempC` is set higher.
+/// The stop override, and a fixed speed below 100 %, never hold fans down at
+/// or above this temperature, even when `StopProbeMaxTempC` is set higher.
 pub const STOP_ALL_MAX_TEMP_C: f64 = 80.0;
+
+/// Why the stop guard ended an override: which override, the channel, and
+/// its raw temperature (for the behavior log).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardTrip {
+    /// "fan stop" or "fixed speed".
+    pub what: &'static str,
+    pub channel: String,
+    pub temp_c: f64,
+}
 
 /// The control loop, minus the timer: the daemon owns the clock and calls
 /// `tick(now)` roughly once a second (jittered). All time-based logic downstream
@@ -104,8 +116,8 @@ pub struct FanEngine<B: HardwareBackend> {
     profile: Profile,
     applying: bool,
     over: Override,
-    /// The channel and raw temperature that last ended the stop override.
-    stop_guard_trip: Option<(String, f64)>,
+    /// What last made the stop guard end an override.
+    guard_trip: Option<GuardTrip>,
     filters: HashMap<usize, ResponseFilter>,
     kicks: HashMap<usize, IdleKick>,
     probes: HashMap<usize, StopProbe>,
@@ -119,7 +131,7 @@ impl<B: HardwareBackend> FanEngine<B> {
             profile,
             applying: false,
             over: Override::None,
-            stop_guard_trip: None,
+            guard_trip: None,
             filters: HashMap::new(),
             kicks: HashMap::new(),
             probes: HashMap::new(),
@@ -158,28 +170,36 @@ impl<B: HardwareBackend> FanEngine<B> {
         self.applying
     }
 
-    pub fn full_speed(&self) -> bool {
-        self.over == Override::FullSpeed
+    /// The fixed-speed override's percent, when it is on.
+    pub fn fixed_speed(&self) -> Option<u8> {
+        match self.over {
+            Override::Fixed(p) => Some(p),
+            _ => None,
+        }
     }
 
     pub fn fans_stopped(&self) -> bool {
         self.over == Override::Stop
     }
 
-    /// Temporary override of every control the backend discovered. It is not
-    /// stored in the profile; turning it off returns to curves or firmware,
-    /// according to the prior applying state. Turning it on ends a fan stop.
-    pub fn set_full_speed(&mut self, enabled: bool) {
-        match (enabled, self.over) {
-            (true, _) => self.set_override(Override::FullSpeed),
-            (false, Override::FullSpeed) => self.set_override(Override::None),
-            (false, _) => {}
+    /// Temporary fixed speed, `Some(percent)` (clamped to 1–100) or `None`
+    /// for off. It is not stored in the profile; turning it off returns to
+    /// curves or firmware, according to the prior applying state. Turning it
+    /// on ends a fan stop. A change of percent rewrites the controls with no
+    /// release in between. Below 100 % the guard in `drive_guarded` can end
+    /// it by itself on any later tick.
+    pub fn set_fixed_speed(&mut self, percent: Option<u8>) {
+        match (percent, self.over) {
+            (Some(p), _) => self.set_override(Override::Fixed(p.clamp(1, 100))),
+            (None, Override::Fixed(_)) => self.set_override(Override::None),
+            (None, _) => {}
         }
     }
 
-    /// Temporary stop of every fan a channel owns. Like full speed it works
-    /// while paused and is not stored; turning it on ends full speed. The
-    /// guard in `drive_stop` can end it by itself on any later tick.
+    /// Temporary stop of every fan a channel owns. Like the fixed speed it
+    /// works while paused and is not stored; turning it on ends the fixed
+    /// speed. The guard in `drive_guarded` can end it by itself on any later
+    /// tick.
     pub fn set_fans_stopped(&mut self, enabled: bool) {
         match (enabled, self.over) {
             (true, _) => self.set_override(Override::Stop),
@@ -188,10 +208,10 @@ impl<B: HardwareBackend> FanEngine<B> {
         }
     }
 
-    /// The channel name and raw temperature that made the stop guard end the
-    /// stop override, once per trip (for the behavior log).
-    pub fn take_stop_guard_trip(&mut self) -> Option<(String, f64)> {
-        self.stop_guard_trip.take()
+    /// What made the stop guard end an override, once per trip (for the
+    /// behavior log).
+    pub fn take_guard_trip(&mut self) -> Option<GuardTrip> {
+        self.guard_trip.take()
     }
 
     fn set_override(&mut self, next: Override) {
@@ -199,9 +219,19 @@ impl<B: HardwareBackend> FanEngine<B> {
         self.over = next;
         match next {
             Override::None => self.release_all_controls(),
-            Override::FullSpeed => { self.drive_full_speed(); }
-            // drive_stop also releases what full speed held outside the channels.
-            Override::Stop => { self.drive_stop(); }
+            // drive_guarded also releases what 100 % held outside the channels.
+            _ => { self.drive_override(); }
+        }
+    }
+
+    /// One pass of the active override. Returns the controls whose write
+    /// landed; may end the override (the stop guard).
+    fn drive_override(&mut self) -> HashSet<String> {
+        match self.over {
+            Override::None => HashSet::new(),
+            Override::Fixed(100) => self.drive_all_full(),
+            Override::Fixed(p) => self.drive_guarded(f64::from(p), "fixed speed"),
+            Override::Stop => self.drive_guarded(0.0, "fan stop"),
         }
     }
 
@@ -214,25 +244,26 @@ impl<B: HardwareBackend> FanEngine<B> {
             .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))))
     }
 
-    /// Stop override, one pass: 0 % on every control of every channel that has
-    /// a temperature; controls of a channel without one and controls that no
-    /// channel owns (a pump can sit there) stay with the firmware. When any
-    /// channel's raw temperature reaches the guard, the override ends and every
-    /// control goes back. Returns the controls whose 0 % write landed.
-    fn drive_stop(&mut self) -> HashSet<String> {
+    /// Stop or slow fixed speed, one pass: `level` on every control of every
+    /// channel that has a temperature; controls of a channel without one and
+    /// controls that no channel owns (a pump can sit there) stay with the
+    /// firmware. When any channel's raw temperature reaches the guard, the
+    /// override ends and every control goes back. Returns the controls whose
+    /// write landed.
+    fn drive_guarded(&mut self, level: f64, what: &'static str) -> HashSet<String> {
         let limit = self.profile.stop_probe_max_temp_c.min(STOP_ALL_MAX_TEMP_C);
         let temps: Vec<Option<f64>> =
             self.profile.channels.iter().map(|ch| self.channel_temp(&ch.sensor_ids)).collect();
         let hot = self.profile.channels.iter().zip(&temps).find_map(|(ch, t)| {
             t.filter(|t| *t >= limit).map(|t| (ch.name.clone(), t))
         });
-        if let Some(trip) = hot {
-            self.stop_guard_trip = Some(trip);
+        if let Some((channel, temp_c)) = hot {
+            self.guard_trip = Some(GuardTrip { what, channel, temp_c });
             self.over = Override::None;
             self.release_all_controls();
             return HashSet::new();
         }
-        let mut stopped = HashSet::new();
+        let mut landed = HashSet::new();
         let owned: HashSet<String> =
             self.profile.channels.iter().flat_map(|ch| ch.control_ids.iter().cloned()).collect();
         for (i, temp) in temps.iter().enumerate() {
@@ -242,9 +273,9 @@ impl<B: HardwareBackend> FanEngine<B> {
                     self.hw.release_control(&id);
                     continue;
                 }
-                self.hw.set_control(&id, 0.0);
+                self.hw.set_control(&id, level);
                 if self.hw.control_write_succeeded(&id) {
-                    stopped.insert(id);
+                    landed.insert(id);
                 } else {
                     self.hw.release_control(&id);
                 }
@@ -253,10 +284,12 @@ impl<B: HardwareBackend> FanEngine<B> {
         let unowned: Vec<String> =
             self.hw.controls().iter().map(|c| c.id.clone()).filter(|id| !owned.contains(id)).collect();
         for id in unowned { self.hw.release_control(&id); }
-        stopped
+        landed
     }
 
-    fn drive_full_speed(&mut self) -> HashSet<String> {
+    /// Every discovered control at 100 %, owned or not, with or without a
+    /// temperature: nothing cools more, so nothing needs a guard.
+    fn drive_all_full(&mut self) -> HashSet<String> {
         let ids: Vec<String> = self.hw.controls().iter().map(|c| c.id.clone()).collect();
         let mut succeeded = HashSet::with_capacity(ids.len());
         for id in ids {
@@ -324,11 +357,7 @@ impl<B: HardwareBackend> FanEngine<B> {
     /// applying, and returns the per-channel status for UI/telemetry.
     pub fn tick(&mut self, now: f64) -> Vec<ChannelStatus> {
         self.hw.update();
-        let override_writes = match self.over {
-            Override::None => HashSet::new(),
-            Override::FullSpeed => self.drive_full_speed(),
-            Override::Stop => self.drive_stop(), // may end the override
-        };
+        let override_writes = self.drive_override(); // may end the override
 
         // A changed fingerprint = a user edit landed since the last tick →
         // apply it on THIS tick, skipping holds and the slew glide.
@@ -443,16 +472,13 @@ impl<B: HardwareBackend> FanEngine<B> {
 
             // The averaging window above keeps running under an override,
             // so the curves resume on valid evidence when it ends.
+            // Only where every write landed: a GPU fan at 0 % is driver
+            // automatic, and a failed write is back with the firmware.
+            let landed = !ch.control_ids.is_empty()
+                && ch.control_ids.iter().all(|id| override_writes.contains(id));
             let forced = match self.over {
-                Override::FullSpeed => Some((100.0, OutputReason::FullSpeed)),
-                // Only where the 0 % landed: a GPU fan at 0 % is driver
-                // automatic, and a failed write is back with the firmware.
-                Override::Stop
-                    if !ch.control_ids.is_empty()
-                        && ch.control_ids.iter().all(|id| override_writes.contains(id)) =>
-                {
-                    Some((0.0, OutputReason::FansStopped))
-                }
+                Override::Fixed(p) if landed => Some((f64::from(p), OutputReason::FixedSpeed)),
+                Override::Stop if landed => Some((0.0, OutputReason::FansStopped)),
                 _ => None,
             };
             if let Some((level, why)) = forced {
@@ -461,8 +487,7 @@ impl<B: HardwareBackend> FanEngine<B> {
                 reason = why;
                 reason_level = 0.0;
                 reason_seconds = 0.0;
-                applied = !ch.control_ids.is_empty()
-                    && ch.control_ids.iter().all(|id| override_writes.contains(id));
+                applied = true;
             }
             if self.over != Override::None {
                 self.kicks.remove(&i);
@@ -608,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn full_speed_drives_all_discovered_controls_and_restores_paused_state() {
+    fn full_fixed_speed_drives_all_discovered_controls_and_restores_paused_state() {
         let mut hw = FakeHw::new();
         hw.controls.push(HwControl { id: "c1".into(), name: "Unassigned fan".into() });
         let log = Rc::clone(&hw.pwm);
@@ -617,31 +642,84 @@ mod tests {
         p.channels[0].sensor_ids.clear();
         let mut engine = FanEngine::new(hw, p);
         assert!(!engine.applying());
-        engine.set_full_speed(true);
+        engine.set_fixed_speed(Some(100));
         let status = engine.tick(0.0);
         assert_eq!(log.borrow().get("c0"), Some(&Some(100.0)));
         assert_eq!(log.borrow().get("c1"), Some(&Some(100.0)));
-        assert_eq!(status[0].reason, OutputReason::FullSpeed);
+        assert_eq!(status[0].reason, OutputReason::FixedSpeed);
         assert_eq!(status[0].output_percent, 100.0);
         assert!(status[0].applied);
-        engine.set_full_speed(false);
+        engine.set_fixed_speed(None);
         assert!(!engine.applying());
         assert_eq!(log.borrow().get("c0"), Some(&None));
         assert_eq!(log.borrow().get("c1"), Some(&None));
     }
 
     #[test]
-    fn pause_cancels_full_speed_and_restores_firmware_control() {
+    fn pause_cancels_fixed_speed_and_restores_firmware_control() {
         let mut engine = FanEngine::new(FakeHw::new(), profile());
         engine.apply();
-        engine.set_full_speed(true);
-        assert_eq!(engine.backend().written(), Some(100.0));
+        engine.set_fixed_speed(Some(60));
+        assert_eq!(engine.backend().written(), Some(60.0));
         engine.stop_applying();
-        assert!(!engine.full_speed());
+        assert_eq!(engine.fixed_speed(), None);
         assert_eq!(engine.backend().written(), None);
         let status = engine.tick(0.0);
         assert!(!status[0].applied);
-        assert_ne!(status[0].reason, OutputReason::FullSpeed);
+        assert_ne!(status[0].reason, OutputReason::FixedSpeed);
+    }
+
+    #[test]
+    fn slow_fixed_speed_drives_only_owned_fans_with_a_temperature() {
+        let mut hw = FakeHw::new();
+        hw.controls.push(HwControl { id: "c1".into(), name: "Unassigned pump".into() });
+        let log = Rc::clone(&hw.pwm);
+        let mut engine = FanEngine::new(hw, profile());
+        engine.set_fixed_speed(Some(100));
+        assert_eq!(log.borrow().get("c1"), Some(&Some(100.0)));
+        // A lower percent rewrites the owned fan at once and hands the
+        // unowned header back to the firmware.
+        engine.set_fixed_speed(Some(40));
+        assert_eq!(engine.fixed_speed(), Some(40));
+        assert_eq!(log.borrow().get("c0"), Some(&Some(40.0)));
+        assert_eq!(log.borrow().get("c1"), Some(&None));
+        let status = engine.tick(0.0);
+        assert_eq!(status[0].reason, OutputReason::FixedSpeed);
+        assert_eq!(status[0].output_percent, 40.0);
+        assert!(status[0].applied);
+    }
+
+    #[test]
+    fn slow_fixed_speed_leaves_a_channel_without_temperature_to_firmware() {
+        let mut p = profile();
+        p.channels[0].sensor_ids.clear();
+        let mut engine = FanEngine::new(FakeHw::new(), p);
+        engine.set_fixed_speed(Some(30));
+        let status = engine.tick(0.0);
+        assert_eq!(engine.backend().written(), None);
+        assert!(!status[0].applied);
+        assert_ne!(status[0].reason, OutputReason::FixedSpeed);
+        engine.set_fixed_speed(Some(100)); // full speed needs no temperature
+        assert_eq!(engine.backend().written(), Some(100.0));
+    }
+
+    #[test]
+    fn guard_ends_a_slow_fixed_speed_but_not_full_speed() {
+        let mut p = profile();
+        p.channels[0].points = vec![CurvePoint::new(20.0, 30.0)];
+        let mut engine = FanEngine::new(FakeHw::new(), p);
+        engine.apply();
+        engine.set_fixed_speed(Some(100));
+        engine.hw.temp = STOP_ALL_MAX_TEMP_C;
+        assert_eq!(engine.tick(0.0)[0].output_percent, 100.0);
+        assert_eq!(engine.fixed_speed(), Some(100), "100 % cools most: no guard");
+        assert_eq!(engine.take_guard_trip(), None);
+        engine.set_fixed_speed(Some(50));
+        assert_eq!(engine.fixed_speed(), None, "the guard refuses a slow speed when hot");
+        let trip = engine.take_guard_trip().expect("trip recorded");
+        assert_eq!(trip.what, "fixed speed");
+        let status = engine.tick(1.0);
+        assert!(status[0].applied && status[0].reason != OutputReason::FixedSpeed, "curves take over");
     }
 
     #[test]
@@ -652,7 +730,7 @@ mod tests {
         let mut p = profile();
         p.channels[0].points = vec![CurvePoint::new(20.0, 60.0)]; // the curve wants 60 %
         let mut engine = FanEngine::new(hw, p);
-        assert!(!engine.applying()); // works while paused, like full speed
+        assert!(!engine.applying()); // works while paused, like the fixed speed
         engine.set_fans_stopped(true);
         let status = engine.tick(0.0);
         assert_eq!(log.borrow().get("c0"), Some(&Some(0.0)));
@@ -684,7 +762,7 @@ mod tests {
         hw.controls.push(HwControl { id: "c1".into(), name: "Unassigned pump".into() });
         let log = Rc::clone(&hw.pwm);
         let mut engine = FanEngine::new(hw, profile());
-        engine.set_full_speed(true);
+        engine.set_fixed_speed(Some(100));
         assert_eq!(log.borrow().get("c1"), Some(&Some(100.0)));
         engine.set_fans_stopped(true);
         assert_eq!(log.borrow().get("c1"), Some(&None));
@@ -692,17 +770,17 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_full_speed_replace_each_other() {
+    fn stop_and_fixed_speed_replace_each_other() {
         let mut engine = FanEngine::new(FakeHw::new(), profile());
-        engine.set_full_speed(true);
+        engine.set_fixed_speed(Some(100));
         engine.set_fans_stopped(true);
-        assert!(engine.fans_stopped() && !engine.full_speed());
+        assert!(engine.fans_stopped() && engine.fixed_speed().is_none());
         assert_eq!(engine.backend().written(), Some(0.0));
-        engine.set_full_speed(false); // not the active override: no change
+        engine.set_fixed_speed(None); // not the active override: no change
         assert!(engine.fans_stopped());
-        engine.set_full_speed(true);
-        assert!(engine.full_speed() && !engine.fans_stopped());
-        assert_eq!(engine.backend().written(), Some(100.0));
+        engine.set_fixed_speed(Some(70));
+        assert!(engine.fixed_speed() == Some(70) && !engine.fans_stopped());
+        assert_eq!(engine.backend().written(), Some(70.0));
     }
 
     #[test]
@@ -735,15 +813,15 @@ mod tests {
         engine.apply();
         engine.set_fans_stopped(true);
         assert_eq!(engine.tick(0.0)[0].output_percent, 0.0);
-        assert_eq!(engine.take_stop_guard_trip(), None);
+        assert_eq!(engine.take_guard_trip(), None);
         engine.hw.temp = STOP_ALL_MAX_TEMP_C; // the profile limit (78) is lower still
         let status = engine.tick(1.0);
         assert!(!engine.fans_stopped());
         assert_ne!(status[0].reason, OutputReason::FansStopped);
         assert!(status[0].applied && status[0].output_percent > 0.0, "curves take over at once");
-        let (name, t) = engine.take_stop_guard_trip().expect("trip recorded");
-        assert_eq!((name.as_str(), t), ("CPU cooler", STOP_ALL_MAX_TEMP_C));
-        assert_eq!(engine.take_stop_guard_trip(), None, "reported once");
+        let trip = engine.take_guard_trip().expect("trip recorded");
+        assert_eq!(trip, GuardTrip { what: "fan stop", channel: "CPU cooler".into(), temp_c: STOP_ALL_MAX_TEMP_C });
+        assert_eq!(engine.take_guard_trip(), None, "reported once");
     }
 
     #[test]
@@ -754,7 +832,7 @@ mod tests {
         engine.hw.update();
         engine.set_fans_stopped(true);
         assert!(!engine.fans_stopped());
-        assert!(engine.take_stop_guard_trip().is_some());
+        assert!(engine.take_guard_trip().is_some());
     }
 
     #[test]
