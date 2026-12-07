@@ -230,7 +230,12 @@ impl App {
                     }
                 }
                 r.on_hover_text(format!(
-                    "Temporarily hold the fans at one speed. Slide fully left to turn it off and                      restore curves or firmware control. At 100%, every detected fan header runs                      at full speed. Below 100%, only fans that a channel drives and that have a                      temperature reading follow the slider; headers in no channel stay on the BIOS                      curve, and the override ends by itself when any channel reaches the trial-stop                      temperature limit (at most {:.0} °C).",
+                    "Temporarily hold the fans at one speed. Slide fully left to turn it off and \
+                     restore curves or firmware control. At 100%, every detected fan header runs \
+                     at full speed. Below 100%, only fans that a channel drives and that have a \
+                     temperature reading follow the slider; headers in no channel stay on the BIOS \
+                     curve. When a channel reaches the trial-stop temperature limit (at most {:.0} °C) \
+                     and its curve asks for more than the slider, the curves take over.",
                     fan_core::STOP_ALL_MAX_TEMP_C
                 ));
             });

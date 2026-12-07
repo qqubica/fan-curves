@@ -244,18 +244,33 @@ impl<B: HardwareBackend> FanEngine<B> {
             .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))))
     }
 
+    /// What a channel's curve asked for on the last tick, with the safety
+    /// floor; `None` before the channel's first reading.
+    fn curve_demand(&self, i: usize) -> Option<f64> {
+        let ch = self.profile.channels.get(i)?;
+        let floor = if self.profile.safety_floor_enabled { ch.min_percent } else { 0.0 };
+        self.filters.get(&i).map(|f| floor.max(f.target_level()))
+    }
+
     /// Stop or slow fixed speed, one pass: `level` on every control of every
     /// channel that has a temperature; controls of a channel without one and
     /// controls that no channel owns (a pump can sit there) stay with the
-    /// firmware. When any channel's raw temperature reaches the guard, the
+    /// firmware. When a channel's raw temperature reaches the guard, the
     /// override ends and every control goes back. Returns the controls whose
     /// write landed.
+    ///
+    /// The end of a stop always adds cooling. The end of a fixed speed adds
+    /// cooling only when the curve asks for more than `level`; otherwise the
+    /// trip would slow the fans down, so a hot channel whose curve asks for
+    /// `level` or less does not trip it.
     fn drive_guarded(&mut self, level: f64, what: &'static str) -> HashSet<String> {
         let limit = self.profile.stop_probe_max_temp_c.min(STOP_ALL_MAX_TEMP_C);
         let temps: Vec<Option<f64>> =
             self.profile.channels.iter().map(|ch| self.channel_temp(&ch.sensor_ids)).collect();
-        let hot = self.profile.channels.iter().zip(&temps).find_map(|(ch, t)| {
-            t.filter(|t| *t >= limit).map(|t| (ch.name.clone(), t))
+        let hot = self.profile.channels.iter().zip(&temps).enumerate().find_map(|(i, (ch, t))| {
+            let t = t.filter(|t| *t >= limit)?;
+            let enough = level > 0.0 && self.curve_demand(i).is_some_and(|d| d <= level);
+            (!enough).then(|| (ch.name.clone(), t))
         });
         if let Some((channel, temp_c)) = hot {
             self.guard_trip = Some(GuardTrip { what, channel, temp_c });
@@ -704,9 +719,9 @@ mod tests {
     }
 
     #[test]
-    fn guard_ends_a_slow_fixed_speed_but_not_full_speed() {
+    fn guard_ends_a_fixed_speed_below_what_the_curve_asks() {
         let mut p = profile();
-        p.channels[0].points = vec![CurvePoint::new(20.0, 30.0)];
+        p.channels[0].points = vec![CurvePoint::new(20.0, 60.0)];
         let mut engine = FanEngine::new(FakeHw::new(), p);
         engine.apply();
         engine.set_fixed_speed(Some(100));
@@ -714,12 +729,45 @@ mod tests {
         assert_eq!(engine.tick(0.0)[0].output_percent, 100.0);
         assert_eq!(engine.fixed_speed(), Some(100), "100 % cools most: no guard");
         assert_eq!(engine.take_guard_trip(), None);
-        engine.set_fixed_speed(Some(50));
-        assert_eq!(engine.fixed_speed(), None, "the guard refuses a slow speed when hot");
+        engine.set_fixed_speed(Some(40));
+        assert_eq!(engine.fixed_speed(), None, "the curve asks 60 %: the guard refuses 40 %");
         let trip = engine.take_guard_trip().expect("trip recorded");
         assert_eq!(trip.what, "fixed speed");
         let status = engine.tick(1.0);
         assert!(status[0].applied && status[0].reason != OutputReason::FixedSpeed, "curves take over");
+    }
+
+    #[test]
+    fn guard_keeps_a_fixed_speed_above_what_the_curve_asks() {
+        let mut p = profile();
+        p.channels[0].points = vec![CurvePoint::new(20.0, 30.0)];
+        let mut engine = FanEngine::new(FakeHw::new(), p);
+        engine.apply();
+        engine.tick(0.0); // the filter learns the curve's demand
+        engine.set_fixed_speed(Some(90));
+        engine.hw.temp = STOP_ALL_MAX_TEMP_C;
+        for t in 1..4 {
+            let status = engine.tick(f64::from(t));
+            assert_eq!(status[0].output_percent, 90.0, "a trip would drop the fans to 30 %");
+        }
+        assert_eq!(engine.fixed_speed(), Some(90));
+        assert_eq!(engine.take_guard_trip(), None);
+        // The curve now asks for more than the fixed speed gives: it ends.
+        engine.profile_mut().channels[0].points = vec![CurvePoint::new(20.0, 95.0)];
+        engine.tick(4.0); // the filter learns the new demand
+        engine.tick(5.0);
+        assert_eq!(engine.fixed_speed(), None);
+        assert!(engine.take_guard_trip().is_some());
+    }
+
+    #[test]
+    fn guard_refuses_a_fixed_speed_before_the_first_reading() {
+        let mut hw = FakeHw::new();
+        hw.temp = STOP_ALL_MAX_TEMP_C;
+        let mut engine = FanEngine::new(hw, profile());
+        engine.set_fixed_speed(Some(90)); // no curve demand known yet
+        assert_eq!(engine.fixed_speed(), None);
+        assert!(engine.take_guard_trip().is_some());
     }
 
     #[test]

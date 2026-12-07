@@ -109,8 +109,9 @@ daemon with `fan-daemon.exe --send shutdown`, and delete the install folder.
   At 100 % every detected fan header runs at full speed. Below 100 %, and for
   the stop, only fans that a channel drives and that have a temperature
   reading are held; the rest stay on the BIOS curve. The stop leaves GPU fans
-  to the driver. A stop or a speed below 100 % ends by itself when any
-  channel reaches the trial-stop temperature limit (at most 80 °C).
+  to the driver. A stop ends by itself when any channel reaches the
+  trial-stop temperature limit (at most 80 °C). A speed below 100 % ends
+  there too, but only when the curve asks for a higher speed.
 
 Logs for reviewing behaviour are in `%AppData%\FanCurves\logs`: a CSV row per
 channel per tick, and `behavior.txt` with only the changes.

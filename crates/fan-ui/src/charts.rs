@@ -318,7 +318,7 @@ fn why_text(s: &fan_core::ChannelStatus, snap: &Snapshot) -> String {
         R::StopProbe => "trial stop · resumes the moment the temp rises".into(),
         R::FixedSpeed if s.output_percent >= 100.0 => "fixed speed override · all fans at 100%".into(),
         R::FixedSpeed => format!(
-            "fixed speed override · all fans at {:.0}% · ends at the temperature limit",
+            "fixed speed override · all fans at {:.0}% · the curve takes over when hot",
             s.output_percent
         ),
         R::FansStopped => "fans stopped override · ends at the temperature limit".into(),

@@ -189,8 +189,10 @@ answers.
   unassigned ones and channels without a valid sensor, with no guard
   (nothing cools more). **Below 100 %** it has the fan stop's scope and
   guard (next item): only controls a channel owns, while that channel has a
-  temperature, and the stop guard ends it. A change of percent rewrites the
-  controls with no release in between (`docs/lessons/fixed-speed-override.md`).
+  temperature. The stop guard ends it only for a hot channel whose curve asks
+  for MORE than the fixed percent (or has no reading yet); otherwise a trip
+  would slow the fans. A change of percent rewrites the controls with no
+  release in between (`docs/lessons/fixed-speed-override.md`).
 - **Fan-stop override**: the same kind of temporary state, but 0 % and only
   on controls that a channel owns, while that channel has a temperature.
   Unassigned headers (a pump can sit there) and channels without a reading

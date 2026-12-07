@@ -4,6 +4,6 @@ It reuses the fixed-speed machinery (`fixed-speed-override.md`), with the differ
 
 Report `FansStopped` only for a channel whose 0 % writes landed. On the NVML backend a 0 % target means driver automatic control and never counts as a landed write, so the GPU channel shows as automatic, not stopped.
 
-A fixed speed below 100 % uses the same scope and guard; the trip line names which override ended.
+A fixed speed below 100 % uses the same scope and guard, but the guard ends it only when the curve asks for more than the fixed percent (`fixed-speed-override.md`); the trip line names which override ended.
 
 The two overrides replace each other, and the guard can refuse a stop or a slow fixed speed. So every override reply carries the actual `fixed_speed` (null when off) and `fans_stopped` state, and the UI sets both from each reply instead of predicting one from the click.
