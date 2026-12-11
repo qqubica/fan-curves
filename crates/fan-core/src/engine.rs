@@ -18,6 +18,7 @@ pub enum OutputReason {
     RampDown,     // slew limit still gliding down toward the target level
     StepDownHold, // lower band reached, waiting out step_down_hold_seconds
     Hysteresis,   // avg maps lower but is not yet hysteresis_c clear of the band edge
+    StepDownDepth, // avg maps lower, but by fewer than step_down_steps steps
     ZeroSnap,     // curve level is under zero_snap_percent → running at 0 instead
     MinFloor,     // channel min_percent overrides a lower curve level
     IdleKick,     // stopped fan briefly spun up by the idle kick
@@ -35,6 +36,7 @@ impl std::fmt::Display for OutputReason {
             OutputReason::RampDown => "RampDown",
             OutputReason::StepDownHold => "StepDownHold",
             OutputReason::Hysteresis => "Hysteresis",
+            OutputReason::StepDownDepth => "StepDownDepth",
             OutputReason::ZeroSnap => "ZeroSnap",
             OutputReason::MinFloor => "MinFloor",
             OutputReason::IdleKick => "IdleKick",
@@ -355,6 +357,7 @@ impl<B: HardwareBackend> FanEngine<B> {
             n(&mut s, ch.averaging_seconds);
             n(&mut s, ch.hysteresis_c);
             n(&mut s, ch.step_down_hold_seconds);
+            n(&mut s, f64::from(ch.step_down_steps));
             n(&mut s, ch.slew_up_percent_per_sec);
             n(&mut s, ch.slew_down_percent_per_sec);
             for pt in &ch.points {
@@ -411,6 +414,7 @@ impl<B: HardwareBackend> FanEngine<B> {
                 filter.averaging_seconds = ch.averaging_seconds;
                 filter.hysteresis_c = ch.hysteresis_c;
                 filter.step_down_hold_seconds = ch.step_down_hold_seconds;
+                filter.step_down_steps = u32::from(ch.step_down_steps);
                 filter.slew_up_percent_per_sec = ch.slew_up_percent_per_sec;
                 filter.slew_down_percent_per_sec = ch.slew_down_percent_per_sec;
                 filter.zero_snap_percent =
@@ -428,6 +432,11 @@ impl<B: HardwareBackend> FanEngine<B> {
                     reason_seconds = remaining;
                 } else if filter.hysteresis_holding {
                     reason = OutputReason::Hysteresis;
+                } else if let Some(level) = filter.step_depth_wait_level {
+                    reason = OutputReason::StepDownDepth;
+                    // The level the CURVE must ask, so no floor here: a floor
+                    // above it would name a level the curve need not reach.
+                    reason_level = level;
                 } else if filter.snapped_to_zero && output <= 0.01 {
                     reason = OutputReason::ZeroSnap;
                     reason_level = filter.curve_level;
@@ -943,6 +952,69 @@ mod tests {
         let st = e.tick(1.0);
         assert_eq!(st[0].output_percent, 0.0);
         assert_ne!(st[0].reason, OutputReason::MinFloor);
+    }
+
+    #[test]
+    fn step_down_depth_reason_names_the_level_it_waits_for() {
+        let mut p = profile();
+        p.channels[0].points =
+            vec![CurvePoint::new(20.0, 0.0), CurvePoint::new(50.0, 30.0), CurvePoint::new(60.0, 60.0)];
+        p.channels[0].averaging_seconds = 2.0;
+        p.channels[0].slew_up_percent_per_sec = 100.0;
+        p.channels[0].step_down_steps = 2;
+        let mut hw = FakeHw::new();
+        hw.temp = 65.0;
+        let mut e = FanEngine::new(hw, p);
+        e.apply();
+        for t in 0..5 {
+            e.tick(t as f64);
+        }
+        // One step lower (30%): the fan stays at 60% and says what it waits for.
+        e.hw.temp = 55.0;
+        let mut st = Vec::new();
+        for t in 5..40 {
+            st = e.tick(t as f64);
+        }
+        assert_eq!(st[0].output_percent, 60.0);
+        assert_eq!(st[0].reason, OutputReason::StepDownDepth);
+        assert_eq!(st[0].reason_level, 0.0);
+        // Two steps lower: the hold runs, then the fan target is the bottom.
+        e.hw.temp = 40.0;
+        for t in 40..60 {
+            st = e.tick(t as f64);
+        }
+        assert_eq!(st[0].target_percent, 0.0);
+    }
+
+    /// A speed held by the step-down depth is still a steadily running fan
+    /// with a stable temperature, so the trial stop applies to it as to any
+    /// other level. The filter keeps its target; the fan resumes there.
+    #[test]
+    fn trial_stop_still_applies_to_a_speed_held_by_the_depth() {
+        let mut p = profile();
+        p.stop_probe_enabled = true;
+        p.stop_probe_run_seconds = 10.0;
+        p.channels[0].points =
+            vec![CurvePoint::new(20.0, 0.0), CurvePoint::new(50.0, 30.0), CurvePoint::new(60.0, 60.0)];
+        p.channels[0].averaging_seconds = 2.0;
+        p.channels[0].slew_up_percent_per_sec = 100.0;
+        p.channels[0].step_down_steps = 2;
+        let mut hw = FakeHw::new();
+        hw.temp = 65.0;
+        let mut e = FanEngine::new(hw, p);
+        e.apply();
+        e.tick(0.0);
+        e.hw.temp = 55.0; // one step lower: the depth holds 60%
+        let mut trial = None;
+        for t in 1..40 {
+            let st = e.tick(t as f64);
+            assert_eq!(st[0].target_percent, 60.0, "the depth keeps the target at t={t}");
+            if st[0].reason == OutputReason::StopProbe && trial.is_none() {
+                assert_eq!(st[0].output_percent, 0.0);
+                trial = Some(t);
+            }
+        }
+        assert!(trial.is_some(), "a stable held speed earns a trial stop");
     }
 
     #[test]

@@ -351,6 +351,9 @@ fn describe(s: &ChannelStatus) -> String {
             n0(Some(s.reason_seconds))
         ),
         OutputReason::Hysteresis => "hysteresis hold".into(),
+        OutputReason::StepDownDepth => {
+            format!("step down waits until the curve asks {}%", n0(Some(s.reason_level)))
+        }
         OutputReason::ZeroSnap => format!("zero snap (curve asks {}%)", n0(Some(s.reason_level))),
         OutputReason::MinFloor => format!("safety floor (curve asks {}%)", n0(Some(s.reason_level))),
         OutputReason::IdleKick => "idle kick".into(),
@@ -459,10 +462,11 @@ fn settings_line(p: &Profile) -> String {
         }
         let _ = write!(
             s,
-            " · avg {}s · hyst {}° · hold {}s · slew {}/{}",
+            " · avg {}s · hyst {}° · hold {}s · steps {} · slew {}/{}",
             n0(Some(ch.averaging_seconds)),
             n01(Some(ch.hysteresis_c)),
             n0(Some(ch.step_down_hold_seconds)),
+            ch.step_down_steps,
             n0(Some(ch.slew_up_percent_per_sec)),
             n0(Some(ch.slew_down_percent_per_sec))
         );
@@ -554,7 +558,7 @@ mod tests {
     #[test]
     fn settings_line_shape() {
         let line = settings_line(&Profile::mac_book_like());
-        assert!(line.starts_with("profile \"Quiet (MacBook-like)\" · snap <20% · kick off · probe 30s/30s/3.5°/60s/<78° · instantApply on | CPU cooler: min 0% · avg 90s · hyst 1.5° · hold 25s · slew 9/8 · curve 20:0 50:10"), "{line}");
-        assert!(line.contains("| Case fans: min 0% · avg 25s · hyst 4° · hold 10s · slew 7/7 · curve 20:0 40:5"), "{line}");
+        assert!(line.starts_with("profile \"Quiet (MacBook-like)\" · snap <20% · kick off · probe 30s/30s/3.5°/60s/<78° · instantApply on | CPU cooler: min 0% · avg 90s · hyst 1.5° · hold 25s · steps 1 · slew 9/8 · curve 20:0 50:10"), "{line}");
+        assert!(line.contains("| Case fans: min 0% · avg 25s · hyst 4° · hold 10s · steps 1 · slew 7/7 · curve 20:0 40:5"), "{line}");
     }
 }

@@ -468,6 +468,9 @@ fn describe(s: &ChannelStatus) -> String {
             format!("step down to {:.0}% in {:.0} s", s.reason_level, s.reason_seconds)
         }
         OutputReason::Hysteresis => "hysteresis hold".into(),
+        OutputReason::StepDownDepth => {
+            format!("step down waits until the curve asks {:.0}%", s.reason_level)
+        }
         OutputReason::ZeroSnap => format!("zero snap (curve asks {:.0}%)", s.reason_level),
         OutputReason::MinFloor => format!("safety floor (curve asks {:.0}%)", s.reason_level),
         OutputReason::IdleKick => "idle kick".into(),

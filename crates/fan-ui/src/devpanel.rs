@@ -160,6 +160,8 @@ enum Fmt {
     Decimal(&'static str),
     /// "45 s" / "2 min" / "1 min 30 s".
     Duration,
+    /// "1 step" / "3 steps".
+    Steps,
 }
 
 fn render(value: f64, fmt: &Fmt) -> String {
@@ -173,6 +175,8 @@ fn render(value: f64, fmt: &Fmt) -> String {
             }
         }
         Fmt::Duration => format_duration(value),
+        Fmt::Steps if value.round() == 1.0 => "1 step".into(),
+        Fmt::Steps => format!("{value:.0} steps"),
     }
 }
 
@@ -281,6 +285,14 @@ pub fn draw(
                 c |= knob(ui, "Step-down hold",
                     "The lower band must hold this long before the fan is allowed to step down.",
                     &mut ch.step_down_hold_seconds, 0.0..=60.0, 5.0, Fmt::Unit(" s"));
+                let mut steps = f64::from(ch.step_down_steps.clamp(1, 5));
+                if knob(ui, "Step down after",
+                    "The fan stays at the highest speed it reached until the curve asks for a speed this many steps lower. Then it drops straight to that speed. 1 step = it follows every step down. The lowest step of the curve always lets it drop.",
+                    &mut steps, 1.0..=5.0, 1.0, Fmt::Steps)
+                {
+                    ch.step_down_steps = steps.round() as u8;
+                    c = true;
+                }
                 c |= knob(ui, "Ramp up",
                     "Fastest the commanded % may RISE - this is what makes a ramp audible-smooth instead of stepped.",
                     &mut ch.slew_up_percent_per_sec, 0.5..=20.0, 0.5, Fmt::Decimal(" %/s"));

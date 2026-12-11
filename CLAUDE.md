@@ -129,6 +129,20 @@ answers.
   (time served but offset unmet shows the Hysteresis why-chip; the timer
   resets if the average pops back into the band); a slew limit (%/s up and
   down) makes every change a glide.
+- **Step-down depth** (`StepDownSteps` per channel, 1–5, default 1 = every
+  step down, the behaviour before the setting existed): the target stays at
+  the highest level it reached until the average maps at least that many
+  steps lower, then it drops straight to the level the curve asks. "Maps
+  lower" in the item above means "maps that many steps lower", for the
+  average (starts the hold timer) and for average + hysteresis (permits the
+  drop). A step is a distinct level after zero snap, so bands that the snap
+  merges into 0 count as one. **The lowest level below the target always
+  permits the drop** (required steps = min(setting, levels that exist below
+  the target)); without this a fan low on its curve could never stop. While
+  the average is lower by too few steps the hold timer does not run and the
+  why-chip is StepDownDepth, with the level the curve must fall to. A held
+  speed is still a running fan with a stable temperature, so the stop probe
+  trial-stops it like any other level; the filter keeps its target.
 - **Tick**: ~1 s, jittered 850–1150 ms so sampling never phase-locks onto
   periodic system activity. All time logic runs on the monotonic clock the
   daemon passes in as `now`, never on tick counts, so tests replay any
@@ -145,7 +159,7 @@ answers.
   at 40/42/60/70/75/82/86 °C, 25 s averaging, 4 °C hysteresis, 10 s hold,
   slew 7. `Performance` is the louder preset (CPU floor 30 %).
 - **Presets overwrite tuning, never the machine**: `adopt_tuning` copies
-  curve, averaging, hysteresis, hold, slew and floor per channel (matched by
+  curve, averaging, hysteresis, hold, step-down depth, slew and floor per channel (matched by
   index) and the profile name; sensor and header assignments and app-level
   switches stay. A GPU channel beyond the preset's two channels is untouched.
 - **A tuning edit renames the profile "Custom"** (curve, response knobs,
@@ -386,7 +400,8 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   switch), SAFETY FLOOR, STOPPED-FAN KICK, STOP INSTEAD OF SLOW, TRIAL STOPS,
   INSTANT APPLY, SOURCES (live temp/rpm per row, header exclusivity), REVIEW
   LOGGING, BACKEND. The averaging slider is a notch index (5 s steps to
-  2 min, 30 s steps to 5 min).
+  2 min, 30 s steps to 5 min). CHANNEL RESPONSE holds averaging, hysteresis,
+  hold, "Step down after" (`StepDownSteps`, 1–5 steps) and the two ramps.
 - **A channel keeps at least one temperature sensor.** The UI refuses to
   untick the last sensor that the backend lists (a stale id does not count)
   and shows why in a hint pill at the bottom of the window for 7 s: an
@@ -416,7 +431,7 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   channel tabs; hover shows the whole line.
 - **Why-chip**: explains, in the chart corner, why the commanded % differs
   from the curve's level (ramp, step-down hold with countdown, hysteresis,
-  zero snap, safety floor, idle kick, stop probe, fixed speed, fans stopped).
+  step-down depth, zero snap, safety floor, idle kick, stop probe, fixed speed, fans stopped).
 - **Fixed-speed slider** ("Run all fans at N% speed"): the left end is off.
   It sends an explicit `set_fixed_speed` on RELEASE, never per drag frame
   (each command holds the engine lock through the EC writes). Until the

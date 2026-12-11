@@ -25,7 +25,9 @@ Fan Curves does the same for a desktop:
   micro-adjusting.
 - **Stepping down is deliberate**: the average must fall below the band by a
   hysteresis margin *and stay there* for a hold period before the fan slows.
-  No flapping at band edges.
+  No flapping at band edges. Optionally the fan stays at the highest speed it
+  reached until the curve asks for a speed several steps lower ("Step down
+  after", 1–5 steps), then drops straight there.
 - **Slew-rate limiting** makes every change a gradual, barely audible glide
   instead of a jump.
 - **Stopped means stopped**: a 0 % floor at idle, plus *zero snap* — any target
@@ -94,8 +96,8 @@ daemon with `fan-daemon.exe --send shutdown`, and delete the install folder.
   the switch back.
 - **Curve**: drag points, double-click to add, right-click to remove,
   Ctrl+Z / Ctrl+Y to undo and redo.
-- **Developer panel**: per-channel averaging window, hysteresis, hold and ramp
-  rates; safety floor, stop threshold, trial stops; which sensors and fans
+- **Developer panel**: per-channel averaging window, hysteresis, hold, step-down
+  depth and ramp rates; safety floor, stop threshold, trial stops; which sensors and fans
   each channel uses, with live readings.
 - **History strip**: ten minutes of average temperature, raw temperature and
   commanded fan speed, with a marker for every fan stop and start. Scroll or

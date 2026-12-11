@@ -26,6 +26,9 @@ pub struct ChannelConfig {
     pub hysteresis_c: f64,
     /// The hysteresis condition must hold continuously this long before the step-down fires.
     pub step_down_hold_seconds: f64,
+    /// The fan stays at the highest level it reached until the average maps
+    /// this many steps lower (1 to 5; 1 = it follows every step down).
+    pub step_down_steps: u8,
     pub slew_up_percent_per_sec: f64,
     pub slew_down_percent_per_sec: f64,
 }
@@ -42,6 +45,7 @@ impl Default for ChannelConfig {
             averaging_seconds: 20.0,
             hysteresis_c: 3.0,
             step_down_hold_seconds: 10.0,
+            step_down_steps: 1,
             slew_up_percent_per_sec: 8.0,
             slew_down_percent_per_sec: 8.0,
         }
@@ -55,6 +59,7 @@ pub struct ChannelTuning {
     pub averaging_seconds: f64,
     pub hysteresis_c: f64,
     pub step_down_hold_seconds: f64,
+    pub step_down_steps: u8,
     pub slew_up_percent_per_sec: f64,
     pub slew_down_percent_per_sec: f64,
     pub min_percent: f64,
@@ -232,6 +237,7 @@ impl Profile {
                     averaging_seconds: c.averaging_seconds,
                     hysteresis_c: c.hysteresis_c,
                     step_down_hold_seconds: c.step_down_hold_seconds,
+                    step_down_steps: c.step_down_steps,
                     slew_up_percent_per_sec: c.slew_up_percent_per_sec,
                     slew_down_percent_per_sec: c.slew_down_percent_per_sec,
                     min_percent: c.min_percent,
@@ -249,6 +255,7 @@ impl Profile {
             dst.averaging_seconds = src.averaging_seconds;
             dst.hysteresis_c = src.hysteresis_c;
             dst.step_down_hold_seconds = src.step_down_hold_seconds;
+            dst.step_down_steps = src.step_down_steps;
             dst.slew_up_percent_per_sec = src.slew_up_percent_per_sec;
             dst.slew_down_percent_per_sec = src.slew_down_percent_per_sec;
             dst.min_percent = src.min_percent;
@@ -296,6 +303,7 @@ impl Profile {
             dst.averaging_seconds = s.averaging_seconds;
             dst.hysteresis_c = s.hysteresis_c;
             dst.step_down_hold_seconds = s.step_down_hold_seconds;
+            dst.step_down_steps = s.step_down_steps;
             dst.slew_up_percent_per_sec = s.slew_up_percent_per_sec;
             dst.slew_down_percent_per_sec = s.slew_down_percent_per_sec;
         }
@@ -394,6 +402,7 @@ mod tests {
         assert_eq!(ch.points[1], CurvePoint::new(50.0, 10.0));
         assert_eq!(ch.hysteresis_c, 1.5);
         assert_eq!(ch.step_down_hold_seconds, 10.0); // missing → default
+        assert_eq!(ch.step_down_steps, 1); // missing → every step down, as before
         assert!(ch.enabled);
     }
 
@@ -404,10 +413,12 @@ mod tests {
         p.channels[0].control_ids = vec!["/lpc/nct6686d/0/control/0".into(), "/lpc/nct6686d/0/control/1".into()];
         p.zero_snap_percent = 28.0;
         p.idle_kick_enabled = true;
+        p.channels[0].step_down_steps = 3;
 
         p.adopt_tuning(&Profile::performance());
 
         assert_eq!(p.name, "Performance");
+        assert_eq!(p.channels[0].step_down_steps, 1); // tuning: the preset's value
         assert_eq!(p.channels[0].min_percent, 30.0); // preset tuning adopted
         assert_eq!(p.channels[0].averaging_seconds, 8.0);
         assert_eq!(p.channels[0].points, Profile::performance().channels[0].points);
@@ -466,6 +477,7 @@ mod tests {
         edit.zero_snap_percent = 28.0;
         edit.idle_kick_enabled = true;
         edit.channels[0].averaging_seconds = 45.0;
+        edit.channels[0].step_down_steps = 3;
         edit.channels[0].points = vec![CurvePoint::new(30.0, 15.0)];
         edit.channels[1].sensor_ids = vec!["t9".into()];
 
@@ -474,6 +486,7 @@ mod tests {
         assert_eq!(live.zero_snap_percent, 28.0);
         assert!(live.idle_kick_enabled);
         assert_eq!(live.channels[0].averaging_seconds, 45.0);
+        assert_eq!(live.channels[0].step_down_steps, 3);
         assert_eq!(live.channels[0].points, vec![CurvePoint::new(30.0, 15.0)]);
         assert_eq!(live.channels[1].sensor_ids, vec!["t9"]);
         assert_eq!(live.channels.len(), 2);
@@ -493,6 +506,7 @@ mod tests {
             "\"AveragingSeconds\"",
             "\"HysteresisC\"",
             "\"StepDownHoldSeconds\"",
+            "\"StepDownSteps\"",
             "\"SlewUpPercentPerSec\"",
             "\"ZeroSnapPercent\"",
             "\"StopProbeMaxTempC\"",

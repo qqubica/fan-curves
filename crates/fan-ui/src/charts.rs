@@ -306,6 +306,10 @@ fn why_text(s: &fan_core::ChannelStatus, snap: &Snapshot) -> String {
             s.output_percent,
             trim(snap.hysteresis_c)
         ),
+        R::StepDownDepth => format!(
+            "holding {:.0}% · steps down when the curve asks {:.0}% or less",
+            s.output_percent, s.reason_level
+        ),
         R::ZeroSnap => format!(
             "stopped · curve's {:.0}% is under the {:.0}% stop threshold",
             s.reason_level, snap.zero_snap_percent

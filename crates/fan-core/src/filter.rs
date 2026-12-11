@@ -11,14 +11,22 @@ use crate::curve::FanCurve;
 ///    maps to a lower level, but the drop only fires once the time has been
 ///    served AND even (average + `hysteresis_c`) maps lower — no flapping at a
 ///    band edge.
-/// 4. Slew limit: the output glides toward the target level at a bounded %/s.
-/// 5. Zero snap: target levels below `zero_snap_percent` collapse to 0 — the fan
+/// 4. Step-down depth: with `step_down_steps` above 1 the fan stays at the
+///    highest level it reached until the average maps that many distinct
+///    levels lower, then drops straight to the level the curve asks. The
+///    lowest level below the target always permits the drop, so a fan near
+///    the bottom of its curve can still stop.
+/// 5. Slew limit: the output glides toward the target level at a bounded %/s.
+/// 6. Zero snap: target levels below `zero_snap_percent` collapse to 0 — the fan
 ///    either runs at a meaningful speed or stays fully stopped, never crawls.
 #[derive(Debug, Clone)]
 pub struct ResponseFilter {
     pub averaging_seconds: f64,
     pub hysteresis_c: f64,
     pub step_down_hold_seconds: f64,
+    /// Distinct levels (after zero snap) the average must map below the target
+    /// before a step down may start. 1 = the next lower level; 0 reads as 1.
+    pub step_down_steps: u32,
     pub slew_up_percent_per_sec: f64,
     pub slew_down_percent_per_sec: f64,
     /// Levels above 0 but strictly below this snap to 0 (0 = disabled).
@@ -45,6 +53,10 @@ pub struct ResponseFilter {
     pub pending_down_level: Option<f64>,
     /// Seconds of `step_down_hold_seconds` still to wait (None when none is pending).
     pub down_hold_remaining: Option<f64>,
+    /// The average maps lower, but by fewer than `step_down_steps` levels: the
+    /// highest level the curve must fall to before a step down may start
+    /// (None otherwise). The hold timer does not run in this state.
+    pub step_depth_wait_level: Option<f64>,
 }
 
 impl Default for ResponseFilter {
@@ -53,6 +65,7 @@ impl Default for ResponseFilter {
             averaging_seconds: 20.0,
             hysteresis_c: 3.0,
             step_down_hold_seconds: 10.0,
+            step_down_steps: 1,
             slew_up_percent_per_sec: 8.0,
             slew_down_percent_per_sec: 8.0,
             zero_snap_percent: 0.0,
@@ -67,6 +80,7 @@ impl Default for ResponseFilter {
             hysteresis_holding: false,
             pending_down_level: None,
             down_hold_remaining: None,
+            step_depth_wait_level: None,
         }
     }
 }
@@ -104,6 +118,7 @@ impl ResponseFilter {
         self.hysteresis_holding = false;
         self.pending_down_level = None;
         self.down_hold_remaining = None;
+        self.step_depth_wait_level = None;
 
         // Snap BOTH evaluations so the hysteresis/hold logic reasons about the level
         // the fan will actually run at; the slew still glides to/from real steps.
@@ -128,19 +143,49 @@ impl ResponseFilter {
                     // lower; the drop additionally needs (average + hysteresis) to map
                     // lower at that moment — reaching the band starts the clock, clearing
                     // its edge by the margin permits the step.
-                    let down_since = *self.down_since.get_or_insert(now);
+                    //
+                    // "Maps lower" means at least `step_down_steps` distinct levels
+                    // lower. The levels are the ones the fan can run at (after zero
+                    // snap), so bands that the snap merges into 0 count as one step.
                     let level_with_margin = self.snap(curve.evaluate(avg + self.hysteresis_c));
-                    let held = now - down_since >= self.step_down_hold_seconds;
-                    if held && level_with_margin < target {
-                        self.target_level = Some(level_with_margin);
+                    let mut below: Vec<f64> = curve
+                        .points()
+                        .iter()
+                        .map(|p| self.snap(p.percent))
+                        .filter(|level| *level < target)
+                        .collect();
+                    below.sort_by(|a, b| b.total_cmp(a)); // highest first
+                    below.dedup();
+                    // Never ask for more steps than exist below the target: the
+                    // lowest level must always permit the drop, or the fan could
+                    // not stop from the low end of its curve.
+                    let need = (self.step_down_steps.max(1) as usize).min(below.len()).max(1);
+                    let steps_down = |level: f64| {
+                        if level < target {
+                            below.iter().filter(|l| **l >= level).count().max(1)
+                        } else {
+                            0
+                        }
+                    };
+                    if steps_down(level_at_avg) < need {
+                        // Lower, but not deep enough: stay, and do not run the clock.
                         self.down_since = None;
-                    } else if !held {
-                        self.pending_down_level =
-                            Some(if level_with_margin < target { level_with_margin } else { level_at_avg });
-                        self.down_hold_remaining =
-                            Some(self.step_down_hold_seconds - (now - down_since));
+                        self.step_depth_wait_level = below.get(need - 1).copied();
                     } else {
-                        self.hysteresis_holding = true; // time served, offset not yet cleared
+                        let margin_clear = steps_down(level_with_margin) >= need;
+                        let down_since = *self.down_since.get_or_insert(now);
+                        let held = now - down_since >= self.step_down_hold_seconds;
+                        if held && margin_clear {
+                            self.target_level = Some(level_with_margin);
+                            self.down_since = None;
+                        } else if !held {
+                            self.pending_down_level =
+                                Some(if margin_clear { level_with_margin } else { level_at_avg });
+                            self.down_hold_remaining =
+                                Some(self.step_down_hold_seconds - (now - down_since));
+                        } else {
+                            self.hysteresis_holding = true; // time served, offset not yet cleared
+                        }
                     }
                 }
                 Some(_) => self.down_since = None,
@@ -184,6 +229,7 @@ impl ResponseFilter {
         self.hysteresis_holding = false;
         self.pending_down_level = None;
         self.down_hold_remaining = None;
+        self.step_depth_wait_level = None;
     }
 }
 
@@ -332,6 +378,115 @@ mod tests {
         }
         assert_eq!(f.target_level(), 20.0);
         assert!(f.down_hold_remaining.expect("hold restarted") > 3.0);
+    }
+
+    /// Short averaging and a fast glide, so the tests see the step logic alone.
+    fn deep(steps: u32) -> ResponseFilter {
+        ResponseFilter {
+            averaging_seconds: 2.0,
+            hysteresis_c: 1.0,
+            step_down_hold_seconds: 10.0,
+            step_down_steps: steps,
+            slew_down_percent_per_sec: 100.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn two_steps_stay_through_one_step_down_then_drop_straight() {
+        let mut f = deep(2);
+        let c = curve();
+        run_flat(&mut f, &c, 0.0, 10, 63.0);
+        assert_eq!(f.target_level(), 40.0);
+
+        // One step lower (the 20% band): no drop, however long it lasts, and
+        // the hold clock does not run.
+        run_flat(&mut f, &c, 10.0, 120, 57.0);
+        assert_eq!(f.target_level(), 40.0);
+        assert_eq!(f.step_depth_wait_level, Some(10.0));
+        assert!(f.down_hold_remaining.is_none());
+        assert!(!f.hysteresis_holding);
+
+        // Two steps lower (the 10% band): now the hold starts...
+        run_flat(&mut f, &c, 130.0, 6, 52.0);
+        assert_eq!(f.target_level(), 40.0);
+        assert!(f.step_depth_wait_level.is_none());
+        assert_eq!(f.pending_down_level, Some(10.0));
+        assert!(f.down_hold_remaining.is_some());
+        // ...and the drop goes straight to 10%, not through 20%.
+        let out = run_flat(&mut f, &c, 136.0, 10, 52.0);
+        assert_eq!(f.target_level(), 10.0);
+        assert_eq!(out, 10.0);
+    }
+
+    #[test]
+    fn coming_back_within_the_depth_resets_the_hold() {
+        let mut f = deep(2);
+        let c = curve();
+        run_flat(&mut f, &c, 0.0, 10, 63.0);
+        run_flat(&mut f, &c, 10.0, 8, 52.0); // two steps down: the clock runs
+        assert!(f.down_hold_remaining.is_some());
+        run_flat(&mut f, &c, 18.0, 5, 57.0); // back to one step down
+        assert!(f.down_hold_remaining.is_none());
+        assert_eq!(f.step_depth_wait_level, Some(10.0));
+        run_flat(&mut f, &c, 23.0, 8, 52.0); // down again: the full hold, afresh
+        assert_eq!(f.target_level(), 40.0);
+        assert!(f.down_hold_remaining.expect("hold restarted") > 3.0);
+    }
+
+    #[test]
+    fn the_margin_must_clear_the_same_depth() {
+        let mut f = deep(2);
+        f.hysteresis_c = 3.0;
+        let c = curve();
+        run_flat(&mut f, &c, 0.0, 10, 63.0);
+        // 54°: the average is two steps down (10%), but 54 + 3 is only one
+        // step down (20%). The time is served and the margin holds the fan.
+        run_flat(&mut f, &c, 10.0, 30, 54.0);
+        assert_eq!(f.target_level(), 40.0);
+        assert!(f.hysteresis_holding);
+        run_flat(&mut f, &c, 40.0, 5, 51.0); // 51 + 3 is two steps down
+        assert_eq!(f.target_level(), 10.0);
+    }
+
+    #[test]
+    fn the_lowest_level_always_permits_the_drop() {
+        let c = curve();
+        // From every level, with more steps asked than the curve has below it.
+        for start in [52.0, 57.0, 63.0] {
+            let mut f = deep(5);
+            run_flat(&mut f, &c, 0.0, 10, start);
+            assert!(f.target_level() > 0.0);
+            run_flat(&mut f, &c, 10.0, 12, 57.0f64.min(start)); // not the lowest: stays
+            assert!(f.target_level() > 0.0);
+            run_flat(&mut f, &c, 22.0, 20, 30.0);
+            assert_eq!(f.target_level(), 0.0, "stuck above 0 from {start}");
+        }
+    }
+
+    #[test]
+    fn levels_merged_by_zero_snap_count_as_one_step() {
+        let mut f = deep(2);
+        f.zero_snap_percent = 20.0; // the 10% band runs at 0
+        let c = curve();
+        run_flat(&mut f, &c, 0.0, 10, 63.0);
+        run_flat(&mut f, &c, 10.0, 30, 57.0); // 20%: one step
+        assert_eq!(f.target_level(), 40.0);
+        assert_eq!(f.step_depth_wait_level, Some(0.0));
+        run_flat(&mut f, &c, 40.0, 15, 52.0); // 10% snapped to 0: the second step
+        assert_eq!(f.target_level(), 0.0);
+    }
+
+    #[test]
+    fn zero_steps_reads_as_one() {
+        let c = curve();
+        for steps in [0, 1] {
+            let mut f = deep(steps);
+            run_flat(&mut f, &c, 0.0, 10, 63.0);
+            run_flat(&mut f, &c, 10.0, 15, 57.0);
+            assert_eq!(f.target_level(), 20.0);
+            assert!(f.step_depth_wait_level.is_none());
+        }
     }
 
     #[test]
