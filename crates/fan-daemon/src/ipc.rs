@@ -13,7 +13,8 @@
 //!                                        plus backend, config path and autostart state
 //!   {"cmd":"history","channel":N,"start":S,"count":C} → up to C samples from absolute
 //!                                        index S (clamped to what is retained; the reply
-//!                                        says where the samples really start)
+//!                                        says where the samples really start); a row is
+//!                                        [wall, avg|null, raw|null, out%, cpu load%|null, gpu load%|null]
 //!   {"cmd":"clear_history"}            → wipe every channel's recorded history
 //!   {"cmd":"update_profile","profile":…} → apply edited settings in place and save
 //!   {"cmd":"preset","name":"quiet"|"performance"} → adopt tuning, keep assignments
@@ -354,6 +355,8 @@ fn respond(line: &str, shared: &Shared) -> serde_json::Value {
                         if s.avg.is_nan() { serde_json::Value::Null } else { json!(s.avg) },
                         s.raw,
                         s.out,
+                        s.cpu_load,
+                        s.gpu_load,
                     ])
                 })
                 .collect();
@@ -594,6 +597,8 @@ mod tests {
             avg: 40.0 + (i % 10) as f64 / 10.0,
             raw: Some(41.5),
             out: if i.is_multiple_of(2) { 20.0 } else { 0.0 },
+            cpu_load: Some(12.5),
+            gpu_load: None,
         }
     }
 
@@ -648,7 +653,14 @@ mod tests {
                 h[0].push(sample(i));
             }
             // A gap: channel 0 sample 100 has no readings at all.
-            h[1].push(HistorySample { wall: 1_700_000_000.0, avg: f64::NAN, raw: None, out: 0.0 });
+            h[1].push(HistorySample {
+                wall: 1_700_000_000.0,
+                avg: f64::NAN,
+                raw: None,
+                out: 0.0,
+                cpu_load: None,
+                gpu_load: None,
+            });
         }
 
         // status carries per-channel retention bounds.
@@ -667,6 +679,8 @@ mod tests {
         assert_eq!(rows[0][0].as_f64().unwrap(), 1_700_000_010.0);
         assert!((rows[0][1].as_f64().unwrap() - sample(10).avg).abs() < 0.051);
         assert_eq!(rows[0][3].as_f64().unwrap(), 20.0);
+        assert!((rows[0][4].as_f64().unwrap() - 12.5).abs() < 0.051);
+        assert!(rows[0][5].is_null());
 
         // An oversized request is capped at the chunk size, not refused.
         let r = respond(r#"{"cmd":"history","channel":0,"start":0,"count":100000}"#, &s);
@@ -678,6 +692,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0][1].is_null());
         assert!(rows[0][2].is_null());
+        assert!(rows[0][4].is_null() && rows[0][5].is_null());
 
         // Unknown channel is an error, not a panic.
         let r = respond(r#"{"cmd":"history","channel":9,"start":0,"count":1}"#, &s);

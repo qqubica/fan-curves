@@ -139,6 +139,18 @@ impl HardwareBackend for SimulatedBackend {
     fn read_control_rpm(&self, control_id: &str) -> Option<f64> {
         self.rpm.get(control_id).copied()
     }
+
+    // Both follow the simulated power, with no draw from the random sequence,
+    // so they do not change the thermal run.
+    fn cpu_load(&self) -> Option<f64> {
+        Some(((self.p_cpu - 32.0) / 1.9).clamp(0.0, 100.0))
+    }
+
+    fn gpu_load(&self) -> Option<f64> {
+        let busy = self.t <= self.load_until;
+        let wobble = (self.t * 0.7).sin();
+        Some(if busy { 94.0 + 4.0 * wobble } else { 4.0 + 2.0 * wobble })
+    }
 }
 
 #[cfg(test)]

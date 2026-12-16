@@ -25,6 +25,12 @@ type Reset = unsafe extern "C" fn(Device, u32) -> i32;
 type Temperature = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
 type FanRpm = unsafe extern "C" fn(Device, *mut FanSpeedInfo) -> i32;
 type GetFieldValues = unsafe extern "C" fn(Device, u32, *mut FieldValue) -> i32;
+type Utilization = unsafe extern "C" fn(Device, *mut UtilizationRates) -> i32;
+
+/// `nvmlUtilization_t`: percent of the last sample period the GPU and its
+/// memory were busy.
+#[repr(C)]
+struct UtilizationRates { gpu: u32, memory: u32 }
 
 #[repr(C)]
 struct FanSpeedInfo { version: u32, fan: u32, speed: u32 }
@@ -64,6 +70,7 @@ struct Api {
     get_temperature: Temperature,
     get_field_values: Option<GetFieldValues>,
     get_fan_rpm: Option<FanRpm>,
+    get_utilization: Option<Utilization>,
     set_fan_speed: Option<Write>,
     reset_fan_speed: Option<Reset>,
 }
@@ -120,6 +127,8 @@ pub struct NvmlBackend {
     auto_reset_attempted: HashSet<(usize, u32)>,
     automatic_requested: HashSet<(usize, u32)>,
     failed: HashSet<(usize, u32)>,
+    /// The busiest GPU's utilization at the last update (history only).
+    load: Option<f64>,
 }
 
 // NVML device handles are opaque, used only by the daemon's single engine thread.
@@ -145,6 +154,7 @@ impl NvmlBackend {
             let get_field_values = optional(&library, b"nvmlDeviceGetFieldValues");
             let get_fan_count: Read = required(&library, b"nvmlDeviceGetNumFans")?;
             let get_fan_rpm: Option<FanRpm> = optional(&library, b"nvmlDeviceGetFanSpeedRPM");
+            let get_utilization: Option<Utilization> = optional(&library, b"nvmlDeviceGetUtilizationRates");
             let limits: Option<Limits> = optional(&library, b"nvmlDeviceGetMinMaxFanSpeed");
             let set_fan_speed: Option<Write> = optional(&library, b"nvmlDeviceSetFanSpeed_v2");
             let reset_fan_speed: Option<Reset> = optional(&library, b"nvmlDeviceSetDefaultFanSpeed_v2");
@@ -154,8 +164,8 @@ impl NvmlBackend {
                 shutdown();
                 return Err(io::Error::other("NVML GPU enumeration failed"));
             }
-            let api = Api { _library: library, shutdown, get_temperature, get_field_values, get_fan_rpm, set_fan_speed, reset_fan_speed };
-            let mut backend = Self { api, gpus: Vec::new(), sensors: Vec::new(), controls: Vec::new(), values: HashMap::new(), active: HashSet::new(), auto_reset_attempted: HashSet::new(), automatic_requested: HashSet::new(), failed: HashSet::new() };
+            let api = Api { _library: library, shutdown, get_temperature, get_field_values, get_fan_rpm, get_utilization, set_fan_speed, reset_fan_speed };
+            let mut backend = Self { api, gpus: Vec::new(), sensors: Vec::new(), controls: Vec::new(), values: HashMap::new(), active: HashSet::new(), auto_reset_attempted: HashSet::new(), automatic_requested: HashSet::new(), failed: HashSet::new(), load: None };
             for index in 0..device_count {
                 let mut dev = std::ptr::null_mut();
                 if handle(index, &mut dev) != 0 || dev.is_null() { continue; }
@@ -237,6 +247,7 @@ impl HardwareBackend for NvmlBackend {
     fn controls(&self) -> &[HwControl] { &self.controls }
     fn update(&mut self) {
         self.values.clear();
+        self.load = None;
         let mut missing = Vec::new();
         for (index, gpu) in self.gpus.iter().enumerate() {
             let mut value = 0;
@@ -253,6 +264,13 @@ impl HardwareBackend for NvmlBackend {
                     } else if matches!(sensor.source, TemperatureSource::NvmlSensor(0)) {
                         // Core temperature drives the existing GPU safety behavior.
                         missing.extend(self.active.iter().filter(|(i, _)| *i == index).copied());
+                    }
+                }
+                // A failed read only leaves a gap in the history line.
+                if let Some(get_utilization) = self.api.get_utilization {
+                    let mut rates = UtilizationRates { gpu: 0, memory: 0 };
+                    if get_utilization(gpu.handle, &mut rates) == 0 && rates.gpu <= 100 {
+                        self.load = Some(self.load.unwrap_or(0.0).max(rates.gpu as f64));
                     }
                 }
                 for fan in 0..gpu.fan_count {
@@ -316,6 +334,7 @@ impl HardwareBackend for NvmlBackend {
         let (gpu, fan) = Self::parse_control(control_id)?;
         self.values.get(&format!("/nvidiagpu/{gpu}/fan/{fan}")).copied()
     }
+    fn gpu_load(&self) -> Option<f64> { self.load }
 }
 
 impl Drop for NvmlBackend {

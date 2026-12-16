@@ -435,6 +435,55 @@ fn hover_chip(painter: &Painter, plot: Rect, x: f32, options: &[String]) {
     painter.galley(at + pad, chosen, TEXT);
 }
 
+/// CPU and GPU load share the fan-% axis. Thin white, no amber: a load is
+/// context for the temperature, not thermal state. The CPU line is dashed and
+/// the GPU line is dotted, so the case-fan strip can show both.
+const LOAD_COLOR: Color32 = Color32::from_rgba_premultiplied(125, 125, 125, 125);
+
+#[derive(Clone, Copy)]
+enum LoadLine {
+    Cpu,
+    Gpu,
+}
+
+impl LoadLine {
+    fn value(self, s: &HistorySample) -> Option<f64> {
+        match self {
+            LoadLine::Cpu => s.cpu_load,
+            LoadLine::Gpu => s.gpu_load,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            LoadLine::Cpu => "cpu load",
+            LoadLine::Gpu => "gpu load",
+        }
+    }
+
+    fn stroke(self, painter: &Painter, points: &[Pos2]) {
+        if points.len() < 2 {
+            return;
+        }
+        match self {
+            LoadLine::Cpu => painter.extend(Shape::dashed_line(points, Stroke::new(1.0_f32, LOAD_COLOR), 5.0, 3.0)),
+            LoadLine::Gpu => painter.extend(Shape::dotted_line(points, LOAD_COLOR, 3.0, 0.9)),
+        }
+    }
+}
+
+/// The load lines a channel's strip shows, CPU first.
+fn load_lines(snap: &Snapshot) -> Vec<LoadLine> {
+    let mut lines = Vec::new();
+    if snap.heat.cpu {
+        lines.push(LoadLine::Cpu);
+    }
+    if snap.heat.gpu {
+        lines.push(LoadLine::Gpu);
+    }
+    lines
+}
+
 pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
     // Seam hairline instead of a card edge: the strip shares the chart's card.
     painter.line_segment(
@@ -511,6 +560,18 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
         }
         painter.add(Shape::mesh(mesh));
         painter.add(Shape::line(line, Stroke::new(1.5_f32, Color32::from_white_alpha(102))));
+
+        // Load lines on the fan-% axis. A missing reading breaks the line.
+        for load in load_lines(snap) {
+            let mut run: Vec<Pos2> = Vec::new();
+            for (i, s) in visible.iter().enumerate() {
+                match load.value(s) {
+                    Some(v) if !v.is_nan() => run.push(Pos2::new(x(i), y_pct(v))),
+                    _ => load.stroke(painter, &std::mem::take(&mut run)),
+                }
+            }
+            load.stroke(painter, &run);
+        }
 
         // Raw "now" temp, faint — a missing reading BREAKS the line rather
         // than bridging over it, which is how a dead sensor should read.
@@ -619,17 +680,34 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
                 if !s.avg.is_nan() {
                     mark(Pos2::new(xx, y_temp(s.avg)));
                 }
+                for load in load_lines(snap) {
+                    if let Some(v) = load.value(s).filter(|v| !v.is_nan()) {
+                        let p = Pos2::new(xx, y_pct(v));
+                        painter.circle_filled(p, 3.2, CARD);
+                        painter.circle_stroke(p, 2.2, Stroke::new(1.0_f32, TEXT));
+                    }
+                }
                 let a = |v: f64| if v.is_nan() { "—".to_string() } else { format!("{v:.1}°") };
                 let clock_s = clock(s.wall, snap.utc_offset_secs);
                 let ago = ago_text(visible[count - 1].wall - s.wall, i == count - 1);
                 let raw = s.raw.map_or("—".to_string(), |r| format!("{r:.1}°"));
+                let temps = format!("avg {} · now {raw} · fan {:.0}%", a(s.avg), s.out);
+                let loads = load_lines(snap)
+                    .into_iter()
+                    .map(|l| {
+                        let name = &l.label()[..3];
+                        l.value(s).filter(|v| !v.is_nan()).map_or(format!("{name} —"), |v| format!("{name} {v:.0}%"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                 hover_chip(
                     painter,
                     plot,
                     xx,
                     &[
-                        format!("{clock_s} · {ago} · avg {} · now {raw} · {:.0}%", a(s.avg), s.out),
-                        format!("{clock_s} · {ago}\navg {} · now {raw} · {:.0}%", a(s.avg), s.out),
+                        format!("{clock_s} · {ago} · {temps} · {loads}"),
+                        format!("{clock_s} · {ago}\n{temps} · {loads}"),
+                        format!("{clock_s} · {ago}\n{temps}\n{loads}"),
                     ],
                 );
             }
@@ -638,8 +716,22 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
         crate::micro(painter, plot.center(), Align2::CENTER_CENTER, "collecting…", FAINT);
     }
 
-    // Legend, right-aligned in the title row.
+    // Legend, right-aligned in the title row. The load entries go to its left,
+    // each with a short sample of its own line, since the text font has no
+    // glyph for a dashed or dotted line.
+    const LEGEND: &str = "avg — · now ·· · fan %";
     let legend = Pos2::new(rect.max.x - 14.0, rect.min.y + 8.0);
-    crate::micro(painter, legend, Align2::RIGHT_TOP, "avg — · now ·· · fan %", FAINT);
+    crate::micro(painter, legend, Align2::RIGHT_TOP, LEGEND, FAINT);
+    let width = |t: &str| {
+        painter.layout_no_wrap(t.to_string(), eframe::egui::FontId::proportional(10.0), FAINT).size().x
+    };
+    let mut right = legend.x - width(LEGEND) - 12.0;
+    let mid_y = legend.y + 6.0;
+    for load in load_lines(snap).into_iter().rev() {
+        crate::micro(painter, Pos2::new(right, legend.y), Align2::RIGHT_TOP, load.label(), FAINT);
+        let sample_right = right - width(load.label()) - 4.0;
+        load.stroke(painter, &[Pos2::new(sample_right - 14.0, mid_y), Pos2::new(sample_right, mid_y)]);
+        right = sample_right - 14.0 - 12.0;
+    }
     let _ = Vec2::ZERO;
 }

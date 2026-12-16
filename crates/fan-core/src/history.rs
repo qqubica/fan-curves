@@ -36,9 +36,9 @@ pub const RING: usize = 600;
 /// Spill retention, ~24 h at the ~1 s tick. Compaction keeps the newest this
 /// many and runs when the file holds twice that, so it costs one rewrite a day.
 pub const KEEP: usize = 86_400;
-/// Bytes per spilled sample: u32 time + three i16 tenths.
-const RECORD: usize = 10;
-/// Records collected in memory before one append to the spill file: a 6 KB
+/// Bytes per spilled sample: u32 time + five i16 tenths.
+const RECORD: usize = 14;
+/// Records collected in memory before one append to the spill file: an 8 KB
 /// write per channel roughly every 10–15 minutes.
 pub const SPILL_BATCH: usize = RING;
 /// Seconds from the Unix epoch to 2020-01-01, so the u32 stamp lasts.
@@ -55,6 +55,10 @@ pub struct HistorySample {
     pub avg: f64,
     pub raw: Option<f64>,
     pub out: f64,
+    /// CPU and GPU load in % at this tick ([`crate::HardwareBackend::cpu_load`]).
+    /// Every channel records both; the UI draws the ones that heat it.
+    pub cpu_load: Option<f64>,
+    pub gpu_load: Option<f64>,
 }
 
 fn to_tenths(v: f64) -> i16 {
@@ -161,6 +165,8 @@ impl ChannelHistory {
         buf[4..6].copy_from_slice(&to_tenths(s.avg).to_le_bytes());
         buf[6..8].copy_from_slice(&to_tenths(s.raw.unwrap_or(f64::NAN)).to_le_bytes());
         buf[8..10].copy_from_slice(&to_tenths(s.out).to_le_bytes());
+        buf[10..12].copy_from_slice(&to_tenths(s.cpu_load.unwrap_or(f64::NAN)).to_le_bytes());
+        buf[12..14].copy_from_slice(&to_tenths(s.gpu_load.unwrap_or(f64::NAN)).to_le_bytes());
         if !self.spill_failed {
             self.pending.extend_from_slice(&buf);
             if self.pending.len() >= SPILL_BATCH * RECORD {
@@ -242,7 +248,15 @@ impl ChannelHistory {
                 let avg = from_tenths(i16::from_le_bytes([r[4], r[5]]));
                 let raw = from_tenths(i16::from_le_bytes([r[6], r[7]]));
                 let out = from_tenths(i16::from_le_bytes([r[8], r[9]]));
-                HistorySample { wall: EPOCH_2020 + t as f64, avg, raw: (!raw.is_nan()).then_some(raw), out }
+                let some = |v: f64| (!v.is_nan()).then_some(v);
+                HistorySample {
+                    wall: EPOCH_2020 + t as f64,
+                    avg,
+                    raw: some(raw),
+                    out,
+                    cpu_load: some(from_tenths(i16::from_le_bytes([r[10], r[11]]))),
+                    gpu_load: some(from_tenths(i16::from_le_bytes([r[12], r[13]]))),
+                }
             })
             .collect()
     }
@@ -381,6 +395,8 @@ mod tests {
             avg: 40.0 + (i % 10) as f64 / 10.0,
             raw: Some(41.0),
             out: (i % 100) as f64,
+            cpu_load: Some((i % 50) as f64 + 0.25),
+            gpu_load: (!i.is_multiple_of(3)).then_some(97.0),
         }
     }
 
@@ -399,6 +415,9 @@ mod tests {
         let expect = sample(299);
         assert!((w[99].avg - expect.avg).abs() < 0.05);
         assert!((w[99].out - expect.out).abs() < 0.05);
+        assert!((w[99].cpu_load.unwrap() - expect.cpu_load.unwrap()).abs() < 0.05);
+        assert_eq!(w[99].gpu_load, expect.gpu_load);
+        assert!(w[1].gpu_load.is_none(), "a missing load stays missing (sample 201)");
     }
 
     #[test]

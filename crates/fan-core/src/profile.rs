@@ -52,6 +52,33 @@ impl Default for ChannelConfig {
     }
 }
 
+/// Which load lines the history strip draws for a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeatSources {
+    pub cpu: bool,
+    pub gpu: bool,
+}
+
+impl ChannelConfig {
+    /// The parts whose load heats what this channel cools. Channels have no
+    /// kind, so this reads the assignments and the name: a channel that drives
+    /// only GPU fans (or, without fans, reads only GPU sensors) or has "GPU"
+    /// in its name shows the GPU load; one with "CPU" in its name shows the
+    /// CPU load; every other channel (the case fans) cools both and shows both.
+    pub fn heat_sources(&self) -> HeatSources {
+        let ids = if self.control_ids.is_empty() { &self.sensor_ids } else { &self.control_ids };
+        let name = self.name.to_ascii_lowercase();
+        let gpu_ids = !ids.is_empty() && ids.iter().all(|id| id.contains("/nvidiagpu/"));
+        if gpu_ids || name.contains("gpu") {
+            HeatSources { cpu: false, gpu: true }
+        } else if name.contains("cpu") {
+            HeatSources { cpu: true, gpu: false }
+        } else {
+            HeatSources { cpu: true, gpu: true }
+        }
+    }
+}
+
 /// One channel's share of a [`TuningSnapshot`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChannelTuning {
@@ -354,6 +381,34 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heat_sources_follow_what_the_channel_cools() {
+        let ch = |name: &str, controls: &[&str], sensors: &[&str]| ChannelConfig {
+            name: name.into(),
+            control_ids: controls.iter().map(|s| s.to_string()).collect(),
+            sensor_ids: sensors.iter().map(|s| s.to_string()).collect(),
+            ..ChannelConfig::default()
+        };
+        let (cpu, gpu, both) = (
+            HeatSources { cpu: true, gpu: false },
+            HeatSources { cpu: false, gpu: true },
+            HeatSources { cpu: true, gpu: true },
+        );
+        // Kuba's profile: the CPU cooler and the case fans read the same
+        // motherboard sensor, so only the name tells them apart.
+        let board = "/lpc/nct6686d/0/temperature/0";
+        let cooler = ch("CPU cooler", &["/lpc/nct6686d/0/control/0", "/lpc/nct6686d/0/control/1"], &[board]);
+        assert_eq!(cooler.heat_sources(), cpu);
+        assert_eq!(ch("Case fans", &["/lpc/nct6686d/0/control/2"], &[board]).heat_sources(), both);
+        let gpu_fans = ch("GPU fans", &["/nvidiagpu/0/control/0"], &["/nvidiagpu/0/temperature/0"]);
+        assert_eq!(gpu_fans.heat_sources(), gpu);
+        // A renamed GPU channel is still known by its fans, or by its sensors
+        // while it has no fans.
+        assert_eq!(ch("Card", &["/nvidiagpu/0/control/0"], &[]).heat_sources(), gpu);
+        assert_eq!(ch("Card", &[], &["/nvidiagpu/0/temperature/0"]).heat_sources(), gpu);
+        assert_eq!(ch("Fan", &[], &[]).heat_sources(), both);
+    }
 
     #[test]
     fn roundtrip_preserves_everything() {

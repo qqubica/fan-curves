@@ -36,5 +36,5 @@ pub use engine::{ChannelStatus, FanEngine, GuardTrip, OutputReason, STOP_ALL_MAX
 pub use filter::ResponseFilter;
 pub use kick::IdleKick;
 pub use probe::StopProbe;
-pub use profile::{ChannelConfig, ChannelTuning, Profile, TuningSnapshot};
+pub use profile::{ChannelConfig, ChannelTuning, HeatSources, Profile, TuningSnapshot};
 pub use sim::SimulatedBackend;

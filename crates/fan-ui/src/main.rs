@@ -495,6 +495,8 @@ pub struct Snapshot {
     /// False while the strip is scrolled back — the live amber dots and the
     /// counting-up stopped span are hidden then.
     pub is_live: bool,
+    /// The load lines the strip draws for the selected channel.
+    pub heat: fan_core::HeatSources,
 }
 
 impl Snapshot {
@@ -512,6 +514,7 @@ impl Snapshot {
             hysteresis_c: ch.map_or(3.0, |c| c.hysteresis_c),
             averaging_seconds: ch.map_or(20.0, |c| c.averaging_seconds),
             hover_x: None,
+            heat: ch.map_or(fan_core::HeatSources { cpu: true, gpu: true }, |c| c.heat_sources()),
             utc_offset_secs: 0,
             autostart: st.inventory.autostart,
             zero_snap_percent: st.profile.as_ref().map_or(20.0, |p| {

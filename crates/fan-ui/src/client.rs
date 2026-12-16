@@ -422,7 +422,8 @@ fn apply_status(st: &mut UiState, reply: &Value, channels: &[ChannelStatus], inv
     st.channels = channels.to_vec();
 }
 
-/// Decode the `history` reply's compact rows: `[wall, avg|null, raw|null, out]`.
+/// Decode the `history` reply's compact rows:
+/// `[wall, avg|null, raw|null, out, cpu load|null, gpu load|null]`.
 fn parse_samples(rows: &Value) -> Vec<HistorySample> {
     rows.as_array()
         .map(|rows| {
@@ -434,6 +435,8 @@ fn parse_samples(rows: &Value) -> Vec<HistorySample> {
                         avg: r.get(1).and_then(Value::as_f64).unwrap_or(f64::NAN),
                         raw: r.get(2).and_then(Value::as_f64),
                         out: r.get(3).and_then(Value::as_f64).unwrap_or(0.0),
+                        cpu_load: r.get(4).and_then(Value::as_f64),
+                        gpu_load: r.get(5).and_then(Value::as_f64),
                     })
                 })
                 .collect()

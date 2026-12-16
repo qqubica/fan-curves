@@ -17,8 +17,8 @@ History, journals and the documentation of removed parts live in
 
 ## Repo
 
-- **Public GitHub repo `qqubica/fan-curves`** (MIT), a nested repo gitignored
-  by the workspace parent. No PRs, push straight to main. CLAUDE.md and
+- **Public GitHub repo `qqubica/fan-curves`** (MIT), a nested repo; the workspace
+  folder around it is not a git repository. No PRs, push straight to main. CLAUDE.md and
   `docs/` are published — keep them accurate, nothing secret in them.
 - Commits carry no `Co-Authored-By` / `Claude-Session` trailers.
 - `AGENTS.md` only points here. Project instructions live in this file;
@@ -282,14 +282,21 @@ Changing them orphans every saved assignment; manual ones do not come back.
   locks them out. `D:(A;;GA;;;IU)` grants Interactive Users (not Everyone, so
   a service or remote session cannot command the fans).
 - **History is daemon-owned**: one `HistorySample` per channel per tick into
-  the two-tier store (exact 600-sample ring + a spill file of 10-byte
+  the two-tier store (exact 600-sample ring + a spill file of 14-byte
   quantized records, delete-on-close, compacted to the newest ~24 h, silent
   RAM-only degradation on any file error). Records go to the spill file in
-  batches of 600 (one 6 KB write per channel every 10–15 minutes); a read
+  batches of 600 (one 8 KB write per channel every 10–15 minutes); a read
   that needs the waiting batch writes it out first. `status` carries per-channel
   `{first,total}` bounds; `history` pages by absolute index (≤ 4096 per
-  reply, compact `[wall,avg,raw,out]` rows, nulls for missing readings). The
-  UI only mirrors it.
+  reply, compact `[wall,avg,raw,out,cpu,gpu]` rows, nulls for missing
+  readings). The UI only mirrors it.
+- **CPU and GPU load** (`HardwareBackend::cpu_load` / `gpu_load`, 0–100 %):
+  every history sample of every channel carries both. CPU load is the busy
+  share of the whole CPU between two ticks (Windows `GetSystemTimes`, Linux
+  `/proc/stat`); GPU load is NVML `nvmlDeviceGetUtilizationRates` (the
+  busiest GPU), an optional symbol whose failure only leaves a gap. A load is
+  never a sensor: no channel can be driven by it, and it is not in the
+  telemetry CSV.
 - **Telemetry** (`<config>/logs/`, switch `TelemetryLoggingEnabled`):
   `telemetry-YYYY-MM-DD.csv`, one row per channel per tick with every
   controller input and output, daily rotation, 7 days kept — the trailing
@@ -441,7 +448,15 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   toggle stays atomic. Never run a status/inventory poll between queued
   override commands.
 - **History strip**: 10-minute window of average (bright), raw (faint
-  dashed) and commanded % (dim + under-fill); wheel ≈ 1 min/notch (Shift
+  dashed) and commanded % (dim + under-fill), plus the load of what the
+  channel cools on the % axis: CPU load dashed, GPU load dotted, thin white
+  (no amber; a load is not thermal state). `ChannelConfig::heat_sources`
+  decides which: a channel with only GPU fans (or "GPU" in its name) shows
+  the GPU, one with "CPU" in its name the CPU, every other channel (the case
+  fans) both. Kuba's request of 2026-12-16 was "add CPU speed, GPU speed and
+  for case fans add both"; the reading of that session is load, since the
+  strip already shows each channel's own fan speed. The legend draws a short
+  sample of each load line (the font has no dashed-line glyph); wheel ≈ 1 min/notch (Shift
   10×), drag pans, double-click or LIVE returns to now. The viewport anchors
   on ABSOLUTE sample indices so incoming ticks never move a scrolled window.
   The under-fill is a hand-built triangle-strip mesh (the staircase outline
