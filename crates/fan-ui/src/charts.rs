@@ -435,29 +435,34 @@ fn hover_chip(painter: &Painter, plot: Rect, x: f32, options: &[String]) {
     painter.galley(at + pad, chosen, TEXT);
 }
 
-/// CPU and GPU load share the fan-% axis. Thin white, no amber: a load is
-/// context for the temperature, not thermal state. The CPU line is dashed and
-/// the GPU line is dotted, so the case-fan strip can show both.
-const LOAD_COLOR: Color32 = Color32::from_rgba_premultiplied(125, 125, 125, 125);
+/// CPU and GPU clock on their own fixed scale, 0 to [`CLOCK_MAX_GHZ`] over
+/// the strip's height (labelled inside the plot's left edge). Thin white, no
+/// amber: a clock is context for the temperature, not thermal state. The CPU
+/// line is dashed and the GPU line is dotted, so the case-fan strip can show
+/// both.
+const CLOCK_COLOR: Color32 = Color32::from_rgba_premultiplied(125, 125, 125, 125);
+/// Fixed, never auto-scaled, so a line's height always means the same speed.
+/// Above the 5.7 GHz boost of the 9950X3D.
+const CLOCK_MAX_GHZ: f64 = 6.0;
 
 #[derive(Clone, Copy)]
-enum LoadLine {
+enum ClockLine {
     Cpu,
     Gpu,
 }
 
-impl LoadLine {
+impl ClockLine {
     fn value(self, s: &HistorySample) -> Option<f64> {
         match self {
-            LoadLine::Cpu => s.cpu_load,
-            LoadLine::Gpu => s.gpu_load,
+            ClockLine::Cpu => s.cpu_ghz,
+            ClockLine::Gpu => s.gpu_ghz,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            LoadLine::Cpu => "cpu load",
-            LoadLine::Gpu => "gpu load",
+            ClockLine::Cpu => "cpu clock",
+            ClockLine::Gpu => "gpu clock",
         }
     }
 
@@ -466,20 +471,20 @@ impl LoadLine {
             return;
         }
         match self {
-            LoadLine::Cpu => painter.extend(Shape::dashed_line(points, Stroke::new(1.0_f32, LOAD_COLOR), 5.0, 3.0)),
-            LoadLine::Gpu => painter.extend(Shape::dotted_line(points, LOAD_COLOR, 3.0, 0.9)),
+            ClockLine::Cpu => painter.extend(Shape::dashed_line(points, Stroke::new(1.0_f32, CLOCK_COLOR), 5.0, 3.0)),
+            ClockLine::Gpu => painter.extend(Shape::dotted_line(points, CLOCK_COLOR, 3.0, 0.9)),
         }
     }
 }
 
-/// The load lines a channel's strip shows, CPU first.
-fn load_lines(snap: &Snapshot) -> Vec<LoadLine> {
+/// The clock lines a channel's strip shows, CPU first.
+fn clock_lines(snap: &Snapshot) -> Vec<ClockLine> {
     let mut lines = Vec::new();
     if snap.heat.cpu {
-        lines.push(LoadLine::Cpu);
+        lines.push(ClockLine::Cpu);
     }
     if snap.heat.gpu {
-        lines.push(LoadLine::Gpu);
+        lines.push(ClockLine::Gpu);
     }
     lines
 }
@@ -529,6 +534,20 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
             - (((c - TEMP_MIN) / (TEMP_MAX - TEMP_MIN)) as f32).clamp(0.0, 1.0) * plot.height()
     };
     let y_pct = |p: f64| plot.max.y - ((p / 100.0) as f32).clamp(0.0, 1.0) * plot.height();
+    let y_ghz = |g: f64| y_pct(g / CLOCK_MAX_GHZ * 100.0);
+    // Clock scale labels sit inside the left edge on the 50 % and 100 % grid
+    // lines, only when the strip draws a clock line.
+    if !clock_lines(snap).is_empty() {
+        for g in [CLOCK_MAX_GHZ / 2.0, CLOCK_MAX_GHZ] {
+            crate::micro(
+                painter,
+                Pos2::new(plot.min.x + 4.0, y_ghz(g) + 1.0),
+                Align2::LEFT_TOP,
+                &format!("{g:.0} GHz"),
+                Color32::from_white_alpha(51),
+            );
+        }
+    }
     // Temperature reference labels only, no lines (the grid belongs to fan %).
     for t in [40.0, 60.0, 80.0] {
         crate::micro(
@@ -561,16 +580,16 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
         painter.add(Shape::mesh(mesh));
         painter.add(Shape::line(line, Stroke::new(1.5_f32, Color32::from_white_alpha(102))));
 
-        // Load lines on the fan-% axis. A missing reading breaks the line.
-        for load in load_lines(snap) {
+        // Clock lines on the GHz scale. A missing reading breaks the line.
+        for clock in clock_lines(snap) {
             let mut run: Vec<Pos2> = Vec::new();
             for (i, s) in visible.iter().enumerate() {
-                match load.value(s) {
-                    Some(v) if !v.is_nan() => run.push(Pos2::new(x(i), y_pct(v))),
-                    _ => load.stroke(painter, &std::mem::take(&mut run)),
+                match clock.value(s) {
+                    Some(v) if !v.is_nan() => run.push(Pos2::new(x(i), y_ghz(v))),
+                    _ => clock.stroke(painter, &std::mem::take(&mut run)),
                 }
             }
-            load.stroke(painter, &run);
+            clock.stroke(painter, &run);
         }
 
         // Raw "now" temp, faint — a missing reading BREAKS the line rather
@@ -680,9 +699,9 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
                 if !s.avg.is_nan() {
                     mark(Pos2::new(xx, y_temp(s.avg)));
                 }
-                for load in load_lines(snap) {
-                    if let Some(v) = load.value(s).filter(|v| !v.is_nan()) {
-                        let p = Pos2::new(xx, y_pct(v));
+                for clock in clock_lines(snap) {
+                    if let Some(v) = clock.value(s).filter(|v| !v.is_nan()) {
+                        let p = Pos2::new(xx, y_ghz(v));
                         painter.circle_filled(p, 3.2, CARD);
                         painter.circle_stroke(p, 2.2, Stroke::new(1.0_f32, TEXT));
                     }
@@ -692,11 +711,11 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
                 let ago = ago_text(visible[count - 1].wall - s.wall, i == count - 1);
                 let raw = s.raw.map_or("—".to_string(), |r| format!("{r:.1}°"));
                 let temps = format!("avg {} · now {raw} · fan {:.0}%", a(s.avg), s.out);
-                let loads = load_lines(snap)
+                let clocks = clock_lines(snap)
                     .into_iter()
                     .map(|l| {
                         let name = &l.label()[..3];
-                        l.value(s).filter(|v| !v.is_nan()).map_or(format!("{name} —"), |v| format!("{name} {v:.0}%"))
+                        l.value(s).filter(|v| !v.is_nan()).map_or(format!("{name} —"), |v| format!("{name} {v:.2} GHz"))
                     })
                     .collect::<Vec<_>>()
                     .join(" · ");
@@ -705,9 +724,9 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
                     plot,
                     xx,
                     &[
-                        format!("{clock_s} · {ago} · {temps} · {loads}"),
-                        format!("{clock_s} · {ago}\n{temps} · {loads}"),
-                        format!("{clock_s} · {ago}\n{temps}\n{loads}"),
+                        format!("{clock_s} · {ago} · {temps} · {clocks}"),
+                        format!("{clock_s} · {ago}\n{temps} · {clocks}"),
+                        format!("{clock_s} · {ago}\n{temps}\n{clocks}"),
                     ],
                 );
             }
@@ -716,7 +735,7 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
         crate::micro(painter, plot.center(), Align2::CENTER_CENTER, "collecting…", FAINT);
     }
 
-    // Legend, right-aligned in the title row. The load entries go to its left,
+    // Legend, right-aligned in the title row. The clock entries go to its left,
     // each with a short sample of its own line, since the text font has no
     // glyph for a dashed or dotted line.
     const LEGEND: &str = "avg — · now ·· · fan %";
@@ -727,10 +746,10 @@ pub fn draw_history_strip(painter: &Painter, rect: Rect, snap: &Snapshot) {
     };
     let mut right = legend.x - width(LEGEND) - 12.0;
     let mid_y = legend.y + 6.0;
-    for load in load_lines(snap).into_iter().rev() {
-        crate::micro(painter, Pos2::new(right, legend.y), Align2::RIGHT_TOP, load.label(), FAINT);
-        let sample_right = right - width(load.label()) - 4.0;
-        load.stroke(painter, &[Pos2::new(sample_right - 14.0, mid_y), Pos2::new(sample_right, mid_y)]);
+    for clock in clock_lines(snap).into_iter().rev() {
+        crate::micro(painter, Pos2::new(right, legend.y), Align2::RIGHT_TOP, clock.label(), FAINT);
+        let sample_right = right - width(clock.label()) - 4.0;
+        clock.stroke(painter, &[Pos2::new(sample_right - 14.0, mid_y), Pos2::new(sample_right, mid_y)]);
         right = sample_right - 14.0 - 12.0;
     }
     let _ = Vec2::ZERO;

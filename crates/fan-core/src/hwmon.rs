@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::backend::{CpuLoadMeter, HardwareBackend, HwControl, HwSensor, SensorKind};
+use crate::backend::{HardwareBackend, HwControl, HwSensor, SensorKind};
 
 pub struct HwmonBackend {
     description: String,
@@ -29,19 +29,18 @@ pub struct HwmonBackend {
     enable_paths: HashMap<String, PathBuf>, // control id → pwmX_enable
     saved_enable: HashMap<String, String>, // original pwmX_enable, restored on release
     values: HashMap<String, f64>,         // refreshed each update()
-    cpu: CpuLoadMeter,
+    cpu_ghz: Option<f64>,
 }
 
-/// Idle and total jiffies of the first `cpu ` line of `/proc/stat`. Idle
-/// counts iowait too; guest time is already inside user and nice.
-fn proc_stat_times() -> Option<(u64, u64)> {
-    let stat = fs::read_to_string("/proc/stat").ok()?;
-    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
-    let v: Vec<u64> = line.split_whitespace().skip(1).take(8).filter_map(|x| x.parse().ok()).collect();
-    if v.len() < 5 {
-        return None;
-    }
-    Some((v[3] + v[4], v.iter().sum()))
+/// Mean of every core's `cpufreq/scaling_cur_freq` (kHz), in GHz.
+fn cpu_clock_ghz() -> Option<f64> {
+    let khz: Vec<f64> = fs::read_dir("/sys/devices/system/cpu")
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().strip_prefix("cpu").is_some_and(|n| n.parse::<u32>().is_ok()))
+        .filter_map(|e| read_trim(&e.path().join("cpufreq/scaling_cur_freq"))?.parse::<f64>().ok())
+        .collect();
+    (!khz.is_empty()).then(|| khz.iter().sum::<f64>() / khz.len() as f64 / 1e6)
 }
 
 fn read_trim(path: &Path) -> Option<String> {
@@ -121,7 +120,7 @@ impl HwmonBackend {
             enable_paths,
             saved_enable: HashMap::new(),
             values: HashMap::new(),
-            cpu: CpuLoadMeter::default(),
+            cpu_ghz: None,
         }
     }
 }
@@ -159,10 +158,7 @@ impl HardwareBackend for HwmonBackend {
                 self.values.insert(id.clone(), v);
             }
         }
-        match proc_stat_times() {
-            Some((idle, total)) => self.cpu.feed(idle, total),
-            None => self.cpu.fail(),
-        }
+        self.cpu_ghz = cpu_clock_ghz();
         for (id, path) in &self.fan_paths {
             if let Some(rpm) = read_trim(path).and_then(|s| s.parse::<f64>().ok()) {
                 self.values.insert(format!("{id}#rpm"), rpm);
@@ -201,7 +197,7 @@ impl HardwareBackend for HwmonBackend {
         self.values.get(&format!("{control_id}#rpm")).copied()
     }
 
-    fn cpu_load(&self) -> Option<f64> {
-        self.cpu.load()
+    fn cpu_clock_ghz(&self) -> Option<f64> {
+        self.cpu_ghz
     }
 }

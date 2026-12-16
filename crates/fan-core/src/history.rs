@@ -11,7 +11,7 @@
 //! [`RING`] samples (the live window) stay in memory at full precision.
 //! Everything also goes to a fixed-size binary record on disk, which is what
 //! scrollback reads. The disk copy is lossy — tenths of a degree/percent,
-//! whole seconds — deliberately below display resolution. The spill is capped
+//! whole MHz, whole seconds — deliberately below display resolution. The spill is capped
 //! at ~24 h by compaction (once a day, when the file holds twice that), which is what
 //! keeps a daemon that runs for weeks from growing a file forever.
 //!
@@ -36,7 +36,7 @@ pub const RING: usize = 600;
 /// Spill retention, ~24 h at the ~1 s tick. Compaction keeps the newest this
 /// many and runs when the file holds twice that, so it costs one rewrite a day.
 pub const KEEP: usize = 86_400;
-/// Bytes per spilled sample: u32 time + five i16 tenths.
+/// Bytes per spilled sample: u32 time + three i16 tenths + two i16 MHz.
 const RECORD: usize = 14;
 /// Records collected in memory before one append to the spill file: an 8 KB
 /// write per channel roughly every 10–15 minutes.
@@ -55,10 +55,11 @@ pub struct HistorySample {
     pub avg: f64,
     pub raw: Option<f64>,
     pub out: f64,
-    /// CPU and GPU load in % at this tick ([`crate::HardwareBackend::cpu_load`]).
-    /// Every channel records both; the UI draws the ones that heat it.
-    pub cpu_load: Option<f64>,
-    pub gpu_load: Option<f64>,
+    /// CPU and GPU clock in GHz at this tick
+    /// ([`crate::HardwareBackend::cpu_clock_ghz`]). Every channel records
+    /// both; the UI draws the ones that heat it.
+    pub cpu_ghz: Option<f64>,
+    pub gpu_ghz: Option<f64>,
 }
 
 fn to_tenths(v: f64) -> i16 {
@@ -75,6 +76,18 @@ fn from_tenths(v: i16) -> f64 {
     } else {
         v as f64 / 10.0
     }
+}
+
+/// A clock in GHz as whole MHz (tenths of a GHz would be too coarse).
+fn to_mhz(ghz: Option<f64>) -> i16 {
+    match ghz {
+        Some(v) if !v.is_nan() => (v * 1000.0).round().clamp(0.0, i16::MAX as f64) as i16,
+        _ => NULL_TENTHS,
+    }
+}
+
+fn from_mhz(v: i16) -> Option<f64> {
+    (v != NULL_TENTHS).then(|| v as f64 / 1000.0)
 }
 
 /// One channel's history.
@@ -165,8 +178,8 @@ impl ChannelHistory {
         buf[4..6].copy_from_slice(&to_tenths(s.avg).to_le_bytes());
         buf[6..8].copy_from_slice(&to_tenths(s.raw.unwrap_or(f64::NAN)).to_le_bytes());
         buf[8..10].copy_from_slice(&to_tenths(s.out).to_le_bytes());
-        buf[10..12].copy_from_slice(&to_tenths(s.cpu_load.unwrap_or(f64::NAN)).to_le_bytes());
-        buf[12..14].copy_from_slice(&to_tenths(s.gpu_load.unwrap_or(f64::NAN)).to_le_bytes());
+        buf[10..12].copy_from_slice(&to_mhz(s.cpu_ghz).to_le_bytes());
+        buf[12..14].copy_from_slice(&to_mhz(s.gpu_ghz).to_le_bytes());
         if !self.spill_failed {
             self.pending.extend_from_slice(&buf);
             if self.pending.len() >= SPILL_BATCH * RECORD {
@@ -254,8 +267,8 @@ impl ChannelHistory {
                     avg,
                     raw: some(raw),
                     out,
-                    cpu_load: some(from_tenths(i16::from_le_bytes([r[10], r[11]]))),
-                    gpu_load: some(from_tenths(i16::from_le_bytes([r[12], r[13]]))),
+                    cpu_ghz: from_mhz(i16::from_le_bytes([r[10], r[11]])),
+                    gpu_ghz: from_mhz(i16::from_le_bytes([r[12], r[13]])),
                 }
             })
             .collect()
@@ -395,8 +408,8 @@ mod tests {
             avg: 40.0 + (i % 10) as f64 / 10.0,
             raw: Some(41.0),
             out: (i % 100) as f64,
-            cpu_load: Some((i % 50) as f64 + 0.25),
-            gpu_load: (!i.is_multiple_of(3)).then_some(97.0),
+            cpu_ghz: Some(3.0 + (i % 50) as f64 * 0.0517),
+            gpu_ghz: (!i.is_multiple_of(3)).then_some(2.925),
         }
     }
 
@@ -415,9 +428,9 @@ mod tests {
         let expect = sample(299);
         assert!((w[99].avg - expect.avg).abs() < 0.05);
         assert!((w[99].out - expect.out).abs() < 0.05);
-        assert!((w[99].cpu_load.unwrap() - expect.cpu_load.unwrap()).abs() < 0.05);
-        assert_eq!(w[99].gpu_load, expect.gpu_load);
-        assert!(w[1].gpu_load.is_none(), "a missing load stays missing (sample 201)");
+        assert!((w[99].cpu_ghz.unwrap() - expect.cpu_ghz.unwrap()).abs() < 0.0006, "clocks keep whole MHz");
+        assert_eq!(w[99].gpu_ghz, expect.gpu_ghz);
+        assert!(w[1].gpu_ghz.is_none(), "a missing clock stays missing (sample 201)");
     }
 
     #[test]

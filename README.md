@@ -101,8 +101,8 @@ daemon with `fan-daemon.exe --send shutdown`, and delete the install folder.
   each channel uses, with live readings.
 - **History strip**: ten minutes of average temperature, raw temperature and
   commanded fan speed, with a marker for every fan stop and start. It also
-  shows the load of what the fans cool: CPU load for the CPU cooler, GPU load
-  for the GPU fans, and both for the case fans. Scroll or
+  shows the clock speed in GHz of what the fans cool: the CPU clock for the
+  CPU cooler, the GPU clock for the GPU fans, and both for the case fans. Scroll or
   drag to look back over the last ~24 hours.
 - **Why-chip**: whenever the fan speed differs from what the curve says, a
   chip on the chart explains why (ramping, waiting out a step-down, stopped

@@ -52,7 +52,7 @@ impl Default for ChannelConfig {
     }
 }
 
-/// Which load lines the history strip draws for a channel.
+/// Which clock lines (CPU, GPU) the history strip draws for a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeatSources {
     pub cpu: bool,
@@ -60,11 +60,11 @@ pub struct HeatSources {
 }
 
 impl ChannelConfig {
-    /// The parts whose load heats what this channel cools. Channels have no
-    /// kind, so this reads the assignments and the name: a channel that drives
-    /// only GPU fans (or, without fans, reads only GPU sensors) or has "GPU"
-    /// in its name shows the GPU load; one with "CPU" in its name shows the
-    /// CPU load; every other channel (the case fans) cools both and shows both.
+    /// The parts that heat what this channel cools. Channels have no kind, so
+    /// this reads the assignments and the name: a channel that drives only
+    /// GPU fans (or, without fans, reads only GPU sensors) or has "GPU" in its
+    /// name shows the GPU clock; one with "CPU" in its name shows the CPU
+    /// clock; every other channel (the case fans) cools both and shows both.
     pub fn heat_sources(&self) -> HeatSources {
         let ids = if self.control_ids.is_empty() { &self.sensor_ids } else { &self.control_ids };
         let name = self.name.to_ascii_lowercase();

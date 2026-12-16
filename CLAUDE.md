@@ -290,13 +290,21 @@ Changing them orphans every saved assignment; manual ones do not come back.
   `{first,total}` bounds; `history` pages by absolute index (≤ 4096 per
   reply, compact `[wall,avg,raw,out,cpu,gpu]` rows, nulls for missing
   readings). The UI only mirrors it.
-- **CPU and GPU load** (`HardwareBackend::cpu_load` / `gpu_load`, 0–100 %):
-  every history sample of every channel carries both. CPU load is the busy
-  share of the whole CPU between two ticks (Windows `GetSystemTimes`, Linux
-  `/proc/stat`); GPU load is NVML `nvmlDeviceGetUtilizationRates` (the
-  busiest GPU), an optional symbol whose failure only leaves a gap. A load is
-  never a sensor: no channel can be driven by it, and it is not in the
-  telemetry CSV.
+- **CPU and GPU clock** (`HardwareBackend::cpu_clock_ghz` / `gpu_clock_ghz`,
+  GHz): every history sample of every channel carries both. The CPU clock is
+  the effective speed of all cores, boost included: PDH `Processor
+  Frequency × % Processor Performance` of `Processor Information(_Total)`
+  (`fan-daemon/src/cpuclock.rs`), the numbers of Task Manager's "Speed".
+  The counters are added by their English names (`PdhAddEnglishCounterW`;
+  this PC runs pl-PL, so `Get-Counter` with English names fails) and read
+  with `PDH_FMT_NOCAP100` (the percentage goes above 100 under boost).
+  `Win32_Processor.CurrentClockSpeed` reads a constant 4300 MHz here, so it
+  cannot show boost. Linux: mean of `cpufreq/scaling_cur_freq`. The GPU clock
+  is NVML `nvmlDeviceGetClockInfo` (graphics clock, the fastest GPU), an
+  optional symbol whose failure only leaves a gap. A clock is never a sensor:
+  no channel can be driven by it, and it is not in the telemetry CSV. The
+  spill file stores clocks as whole MHz.
+
 - **Telemetry** (`<config>/logs/`, switch `TelemetryLoggingEnabled`):
   `telemetry-YYYY-MM-DD.csv`, one row per channel per tick with every
   controller input and output, daily rotation, 7 days kept — the trailing
@@ -448,15 +456,16 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
   toggle stays atomic. Never run a status/inventory poll between queued
   override commands.
 - **History strip**: 10-minute window of average (bright), raw (faint
-  dashed) and commanded % (dim + under-fill), plus the load of what the
-  channel cools on the % axis: CPU load dashed, GPU load dotted, thin white
-  (no amber; a load is not thermal state). `ChannelConfig::heat_sources`
+  dashed) and commanded % (dim + under-fill), plus the clock of what the
+  channel cools on a fixed 0–6 GHz scale (labelled inside the left edge at
+  3 and 6 GHz): CPU clock dashed, GPU clock dotted, thin white (no amber; a
+  clock is not thermal state). `ChannelConfig::heat_sources`
   decides which: a channel with only GPU fans (or "GPU" in its name) shows
   the GPU, one with "CPU" in its name the CPU, every other channel (the case
   fans) both. Kuba's request of 2026-12-16 was "add CPU speed, GPU speed and
-  for case fans add both"; the reading of that session is load, since the
-  strip already shows each channel's own fan speed. The legend draws a short
-  sample of each load line (the font has no dashed-line glyph); wheel ≈ 1 min/notch (Shift
+  for case fans add both"; the first build drew the load in %, and Kuba then
+  asked for the speed in GHz instead. The legend draws a short
+  sample of each clock line (the font has no dashed-line glyph); wheel ≈ 1 min/notch (Shift
   10×), drag pans, double-click or LIVE returns to now. The viewport anchors
   on ABSOLUTE sample indices so incoming ticks never move a scrolled window.
   The under-fill is a hand-built triangle-strip mesh (the staircase outline

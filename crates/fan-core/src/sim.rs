@@ -142,14 +142,17 @@ impl HardwareBackend for SimulatedBackend {
 
     // Both follow the simulated power, with no draw from the random sequence,
     // so they do not change the thermal run.
-    fn cpu_load(&self) -> Option<f64> {
-        Some(((self.p_cpu - 32.0) / 1.9).clamp(0.0, 100.0))
+    // A 9950X3D-like CPU: about 4.4 GHz near idle, 5.2–5.6 GHz under load.
+    fn cpu_clock_ghz(&self) -> Option<f64> {
+        let busy = ((self.p_cpu - 38.0) / 150.0).clamp(0.0, 1.0);
+        Some(4.4 + 1.0 * busy + 0.05 * (self.t * 0.9).sin())
     }
 
-    fn gpu_load(&self) -> Option<f64> {
+    // An RTX 5080-like GPU: about 0.6 GHz at idle, 2.8 GHz under load.
+    fn gpu_clock_ghz(&self) -> Option<f64> {
         let busy = self.t <= self.load_until;
         let wobble = (self.t * 0.7).sin();
-        Some(if busy { 94.0 + 4.0 * wobble } else { 4.0 + 2.0 * wobble })
+        Some(if busy { 2.8 + 0.05 * wobble } else { 0.6 + 0.05 * wobble })
     }
 }
 

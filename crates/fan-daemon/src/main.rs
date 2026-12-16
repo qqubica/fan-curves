@@ -15,6 +15,8 @@
 
 #[cfg(windows)]
 mod autostart;
+#[cfg(windows)]
+mod cpuclock;
 mod ipc;
 #[cfg(windows)]
 mod nct6686;
@@ -70,27 +72,8 @@ impl HardwareBackend for Backend {
     fn control_write_succeeded(&self, id: &str) -> bool { dispatch!(self, b => b.control_write_succeeded(id)) }
     fn release_control(&mut self, id: &str) { dispatch!(self, b => b.release_control(id)) }
     fn read_control_rpm(&self, id: &str) -> Option<f64> { dispatch!(self, b => b.read_control_rpm(id)) }
-    fn cpu_load(&self) -> Option<f64> { dispatch!(self, b => b.cpu_load()) }
-    fn gpu_load(&self) -> Option<f64> { dispatch!(self, b => b.gpu_load()) }
-}
-
-/// Idle and total CPU time of the whole machine, in 100 ns units. Kernel time
-/// includes idle time.
-#[cfg(windows)]
-fn system_cpu_times() -> Option<(u64, u64)> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileTime { low: u32, high: u32 }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
-    }
-    let (mut idle, mut kernel, mut user) = (FileTime::default(), FileTime::default(), FileTime::default());
-    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
-        return None;
-    }
-    let v = |t: &FileTime| ((t.high as u64) << 32) | t.low as u64;
-    Some((v(&idle), v(&kernel) + v(&user)))
+    fn cpu_clock_ghz(&self) -> Option<f64> { dispatch!(self, b => b.cpu_clock_ghz()) }
+    fn gpu_clock_ghz(&self) -> Option<f64> { dispatch!(self, b => b.gpu_clock_ghz()) }
 }
 
 /// The Windows machine: motherboard headers (NCT6686D) and NVIDIA GPU fans
@@ -103,7 +86,7 @@ pub struct WindowsBackend {
     sensors: Vec<HwSensor>,
     controls: Vec<HwControl>,
     description: String,
-    cpu: fan_core::backend::CpuLoadMeter,
+    cpu_clock: Option<cpuclock::CpuClock>,
 }
 
 #[cfg(windows)]
@@ -132,7 +115,7 @@ impl WindowsBackend {
             names.push(b.description());
         }
         let description = names.join(" + ");
-        Some(Self { nct, gpu, sensors, controls, description, cpu: Default::default() })
+        Some(Self { nct, gpu, sensors, controls, description, cpu_clock: cpuclock::CpuClock::open() })
     }
 }
 
@@ -145,10 +128,7 @@ impl HardwareBackend for WindowsBackend {
     fn update(&mut self) {
         if let Some(b) = &mut self.nct { b.update(); }
         if let Some(b) = &mut self.gpu { b.update(); }
-        match system_cpu_times() {
-            Some((idle, total)) => self.cpu.feed(idle, total),
-            None => self.cpu.fail(),
-        }
+        if let Some(c) = &mut self.cpu_clock { c.update(); }
     }
     fn read_value(&self, id: &str) -> Option<f64> {
         self.nct.as_ref().and_then(|b| b.read_value(id)).or_else(|| self.gpu.as_ref().and_then(|b| b.read_value(id)))
@@ -174,8 +154,8 @@ impl HardwareBackend for WindowsBackend {
     fn read_control_rpm(&self, id: &str) -> Option<f64> {
         self.nct.as_ref().and_then(|b| b.read_control_rpm(id)).or_else(|| self.gpu.as_ref().and_then(|b| b.read_control_rpm(id)))
     }
-    fn cpu_load(&self) -> Option<f64> { self.cpu.load() }
-    fn gpu_load(&self) -> Option<f64> { self.gpu.as_ref().and_then(|b| b.gpu_load()) }
+    fn cpu_clock_ghz(&self) -> Option<f64> { self.cpu_clock.as_ref().and_then(|c| c.ghz()) }
+    fn gpu_clock_ghz(&self) -> Option<f64> { self.gpu.as_ref().and_then(|b| b.gpu_clock_ghz()) }
 }
 
 const USAGE: &str = "\
@@ -732,13 +712,13 @@ fn main() {
 
     while !shared.stop.load(Ordering::SeqCst) {
         let now = start.elapsed().as_secs_f64();
-        let (statuses, profile_snapshot, telemetry_on, guard_trip, loads) = {
+        let (statuses, profile_snapshot, telemetry_on, guard_trip, clocks) = {
             let mut engine = shared.engine.lock().unwrap();
             let statuses = engine.tick(now);
             shared.publish(&engine);
             let guard_trip = engine.take_guard_trip();
-            let loads = (engine.backend().cpu_load(), engine.backend().gpu_load());
-            (statuses, engine.profile().clone(), engine.profile().telemetry_logging_enabled, guard_trip, loads)
+            let clocks = (engine.backend().cpu_clock_ghz(), engine.backend().gpu_clock_ghz());
+            (statuses, engine.profile().clone(), engine.profile().telemetry_logging_enabled, guard_trip, clocks)
         };
         if let Some(trip) = guard_trip {
             let message = ipc::guard_message(&trip);
@@ -763,8 +743,8 @@ fn main() {
                     avg: s.effective_temp,
                     raw: s.raw_temp,
                     out: s.output_percent,
-                    cpu_load: loads.0,
-                    gpu_load: loads.1,
+                    cpu_ghz: clocks.0,
+                    gpu_ghz: clocks.1,
                 });
             }
         }

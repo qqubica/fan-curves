@@ -495,7 +495,7 @@ pub struct Snapshot {
     /// False while the strip is scrolled back — the live amber dots and the
     /// counting-up stopped span are hidden then.
     pub is_live: bool,
-    /// The load lines the strip draws for the selected channel.
+    /// The clock lines the strip draws for the selected channel.
     pub heat: fan_core::HeatSources,
 }
 
