@@ -482,10 +482,12 @@ new tray icons into the overflow flyout — drag it onto the taskbar to pin it.
 
 - CPU cooler channel: headers `control/0` and `control/1` — the second
   NH-D15 fan sits on the board's "Pump Fan" header, a manual assignment.
-  Its sensors are the CPU CCD temperatures, not the hotter Tctl; a 0 % command
-  with Tctl in the 60s is consistent with the profile
-  (`docs/lessons/cpu-temperature-selection.md`). Preserve the user's curves
-  and assignments in every deployment.
+  Its sensor is the board's CPU temperature (`/lpc/nct6686d/0/temperature/0`,
+  the same as the case fans; found in the profile on 2026-12-16), not the
+  hotter Tctl, so a 0 % command with Tctl in the 60s is consistent with the
+  profile (`docs/lessons/cpu-temperature-selection.md`; that lesson was
+  written when the channel read the CCD temperatures). Preserve the user's
+  curves and assignments in every deployment.
 - **BIOS: every fan header explicitly on PWM, never Auto** (the water-pump
   header has its own menu entry). Auto re-probes at boot and can pick DC,
   where low duties sit below stall voltage. If a low-duty fault reappears,
