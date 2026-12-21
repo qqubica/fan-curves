@@ -48,8 +48,8 @@ Write a new rule in the file of its folder. It goes here only when it holds for 
   `curve` (staircase), `filter` (the MacBook feel), `kick`, `probe`, `profile`,
   `engine` (the tick), `backend` (hardware trait), `sim` (thermal-plant
   simulation), `hwmon` (Linux sysfs backend), `history` (two-tier strip
-  history), `icon` (the app mark as pixels, shared by UI and tray, plus the
-  `.res` encoder that `fan-ui` and `fan-tray` `build.rs` include by path to
+  history), `icon` (the app mark as pixels, shared by UI, tray and daemon, plus the
+  `.res` encoder that the `build.rs` of all three programs includes by path to
   embed it as the executables' icon; MSVC links a `.res` directly, no `rc.exe`).
 - `crates/fan-daemon` — the resident process: tick loop, IPC server, telemetry
   log, autostart, and the Windows backends (`pawnio` + `nct6686` for the

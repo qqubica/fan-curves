@@ -2,9 +2,9 @@
 //! shipped as an asset.
 //!
 //! Lives in core because two processes need it: the UI window/taskbar icon and
-//! the tray launcher. The build scripts of both also include this file by path
+//! the tray launcher. The build scripts of both and of the daemon also include this file by path
 //! (no build dependency) to embed the mark as the executables' icon resource,
-//! which the Start-menu shortcut and Explorer show. The geometry: a near-black disc, a hairline white ring, three blade ellipses centred 8 above
+//! which Task Manager, the Start-menu shortcut and Explorer show. The geometry: a near-black disc, a hairline white ring, three blade ellipses centred 8 above
 //! the hub at radii 2.5 × 5 and rotated 0/120/240°, and a radius-3 hub.
 
 /// Icon edge in pixels.
