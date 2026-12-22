@@ -1184,10 +1184,11 @@ whole code against its own promises. What they found and what changed:
 
 **The first run on the real PC** (2026-12-22, 09:54). Until then the rewritten code for the chip had met only simulated headers. The
 installer replaced 0.4.1 in 16 s, with three seconds between the last tick of the old daemon and the first of the new one, and `--check`
-passed at the first try. The logs of 0.4 (330,169 ticks) were taken over in three seconds. In the first ten minutes every CPU thread was
-busy with other work: 600 ticks in 602 s, no gap above two seconds. A pause gave the headers back: the BIOS had the cooler at 1,540 rpm
-within six seconds, and `--check` passed again after it. Not seen on the real PC by then: a crash, a cancelled shutdown, sleep and
-wake-up, and a start at logon.
+passed at the first try. The logs of 0.4 (330,169 ticks) were taken over in three seconds. The first ten minutes had heavy load from other
+work: 600 ticks in 602 s, no gap above two seconds. A pause gave the headers back: the BIOS had the cooler at 1,540 rpm within six
+seconds, and `--check` passed again after it. System Fan #1 read 0 rpm at 20 % for 49 s, and nothing raised an alarm. Not seen on the
+real PC by then: a crash, a cancelled shutdown, sleep and wake-up, a start at logon, and a GPU fan that starts from a standstill (the
+driver kept both turning).
 
 The README pictures were made with
 

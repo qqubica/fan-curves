@@ -18,6 +18,8 @@
 - A tray or window that cannot be closed (one that runs elevated) does not stop an update: its file is renamed to `*.old`, the new one
   takes the name, and the next run cleans up.
 - Whatever goes wrong, the script ends with a daemon started.
+- **An unknown option is an error** (`CmdletBinding`). The script of 0.4 has no `-Undo` and drops it without a word: called like
+  that from an old checkout it installs the old generation.
 - Production binaries never run from the checkout or a worktree. A task that captured a build-directory path was the cause of a stale
   deployment once.
 - Two logon tasks: `FanCurvesDaemon` (highest rights, runs `wscript start-daemon.vbs`, hidden) and `FanCurvesTray` (ordinary rights).

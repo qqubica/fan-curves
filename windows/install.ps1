@@ -19,6 +19,10 @@
 # touched; a copy of it goes into "previous" too.
 #
 # This file is ASCII: PowerShell 5.1 reads anything else wrongly.
+#
+# CmdletBinding makes an unknown option an error. Without it PowerShell drops
+# a mistyped -Undo, and the script would install.
+[CmdletBinding()]
 param([switch]$SkipBuild, [switch]$Undo)
 $ErrorActionPreference = 'Stop'
 
