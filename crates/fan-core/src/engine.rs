@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -173,6 +172,48 @@ pub struct DieTemps {
     pub gpu: Option<f64>,
 }
 
+/// Every setting that shapes the control path: zero snap, per-channel tuning,
+/// the curve and the sensor assignments. Idle-kick/stop-probe params and
+/// UI-only settings stay out: they need no snap, and a false positive here
+/// jumps the fan for no reason.
+#[derive(Debug, Default, PartialEq)]
+struct Fingerprint {
+    /// As bits, so that a NaN equals itself.
+    numbers: Vec<u64>,
+    sensors: String,
+}
+
+impl Fingerprint {
+    /// Runs on every tick, so it makes no text of the numbers.
+    fn take(&mut self, p: &Profile) {
+        self.numbers.clear();
+        self.sensors.clear();
+        let numbers = &mut self.numbers;
+        let mut n = |v: f64| numbers.push(if v.is_nan() { f64::NAN } else { v }.to_bits());
+        n(if p.zero_snap_enabled { p.zero_snap_percent } else { 0.0 });
+        for ch in &p.channels {
+            n(f64::from(u8::from(ch.enabled)));
+            n(if p.safety_floor_enabled { ch.min_percent } else { 0.0 });
+            n(ch.averaging_seconds);
+            n(ch.hysteresis_c);
+            n(ch.step_down_hold_seconds);
+            n(f64::from(ch.step_down_steps));
+            n(ch.slew_up_percent_per_sec);
+            n(ch.slew_down_percent_per_sec);
+            n(ch.points.len() as f64);
+            for pt in &ch.points {
+                n(pt.temp_c);
+                n(pt.percent);
+            }
+            self.sensors.push('|');
+            for id in &ch.sensor_ids {
+                self.sensors.push_str(id);
+                self.sensors.push(',');
+            }
+        }
+    }
+}
+
 /// The control loop, minus the timer: the daemon owns the clock and calls
 /// `tick(now)` roughly once a second (jittered). All time-based logic downstream
 /// uses the monotonic `now` parameter, so uneven spacing is harmless — and tests
@@ -207,7 +248,10 @@ pub struct FanEngine<B: HardwareBackend> {
     refused: HashMap<String, (f64, f64)>,
     /// Spin one fan up so that the user can find it: id and end time.
     identify: Option<(String, f64)>,
-    settings_sig: Option<String>,
+    /// The settings that shaped the last tick; None before the first one. The
+    /// other one only keeps its memory, for the next tick.
+    settings: Option<Fingerprint>,
+    old_settings: Fingerprint,
     last_now: Option<f64>,
     notes: Vec<(Kind, String)>,
 }
@@ -234,7 +278,8 @@ impl<B: HardwareBackend> FanEngine<B> {
             health: HashMap::new(),
             refused: HashMap::new(),
             identify: None,
-            settings_sig: None,
+            settings: None,
+            old_settings: Fingerprint::default(),
             last_now: None,
             notes: Vec::new(),
         }
@@ -623,37 +668,16 @@ impl<B: HardwareBackend> FanEngine<B> {
         self.gpu_guard.reset();
     }
 
-    /// Fingerprint of every setting that shapes the control path: zero snap,
-    /// per-channel tuning, the curve and the sensor assignments. When it changes
-    /// between ticks the change came from a user edit — and every live filter is
-    /// told to apply it INSTANTLY, skipping step-down holds, hysteresis and the
-    /// slew glide. Idle-kick/stop-probe params and UI-only settings stay out:
-    /// they need no snap, and a false positive here jumps the fan for no reason.
-    fn settings_signature(&self) -> String {
-        let p = &self.profile;
-        let mut s = String::with_capacity(256);
-        let n = |s: &mut String, v: f64| {
-            let _ = write!(s, "{v} ");
-        };
-        n(&mut s, if p.zero_snap_enabled { p.zero_snap_percent } else { 0.0 });
-        for ch in &p.channels {
-            s.push('|');
-            s.push(if ch.enabled { '+' } else { '-' });
-            n(&mut s, if p.safety_floor_enabled { ch.min_percent } else { 0.0 });
-            n(&mut s, ch.averaging_seconds);
-            n(&mut s, ch.hysteresis_c);
-            n(&mut s, ch.step_down_hold_seconds);
-            n(&mut s, f64::from(ch.step_down_steps));
-            n(&mut s, ch.slew_up_percent_per_sec);
-            n(&mut s, ch.slew_down_percent_per_sec);
-            for pt in &ch.points {
-                n(&mut s, pt.temp_c);
-                n(&mut s, pt.percent);
-            }
-            s.push('/');
-            s.push_str(&ch.sensor_ids.join(","));
-        }
-        s
+    /// Whether a setting that shapes the control path has changed since the
+    /// last call. A change between two ticks came from a user edit — and every
+    /// live filter is told to apply it INSTANTLY, skipping step-down holds,
+    /// hysteresis and the slew glide.
+    fn settings_changed(&mut self) -> bool {
+        let mut now = std::mem::take(&mut self.old_settings);
+        now.take(&self.profile);
+        let changed = self.settings.as_ref().is_some_and(|before| *before != now);
+        self.old_settings = self.settings.replace(now).unwrap_or_default();
+        changed
     }
 
     /// Take the backend's fresh readings, without impossible spikes.
@@ -744,13 +768,11 @@ impl<B: HardwareBackend> FanEngine<B> {
 
         // A changed fingerprint = a user edit landed since the last tick →
         // apply it on THIS tick, skipping holds and the slew glide.
-        let sig = self.settings_signature();
-        if self.settings_sig.as_ref().is_some_and(|prev| *prev != sig) && self.profile.instant_apply_enabled {
+        if self.settings_changed() && self.profile.instant_apply_enabled {
             for c in &mut self.controllers {
                 c.apply_now();
             }
         }
-        self.settings_sig = Some(sig);
         self.step_heat_guard(dt);
 
         // Decide every channel first, then write all of them in one device
