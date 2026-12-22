@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +134,23 @@ pub struct Profile {
     pub zero_snap_enabled: bool,
     /// Targets above 0% but below this stop the fan — meaningful speed or nothing.
     pub zero_snap_percent: f64,
+    /// When true, the fans of a part whose own die stays hot run at least at
+    /// `heat_guard_percent`, whatever their curve and its sensors say.
+    pub heat_guard_enabled: bool,
+    pub heat_guard_temp_c: f64,
+    pub heat_guard_seconds: f64,
+    pub heat_guard_percent: f64,
+    /// When true, a fan that starts from a stop first gets
+    /// `start_help_percent` for `start_help_seconds`, so that it breaks away.
+    pub start_help_enabled: bool,
+    pub start_help_percent: f64,
+    pub start_help_seconds: f64,
+    /// When true, a fan that had to start again within `calm_stops_minutes` of
+    /// a stop runs at least that long before the next one.
+    pub calm_stops_enabled: bool,
+    pub calm_stops_minutes: f64,
+    /// Names the user gave to sensors and headers, by hardware id.
+    pub names: BTreeMap<String, String>,
     pub channels: Vec<ChannelConfig>,
 }
 
@@ -154,6 +173,18 @@ impl Default for Profile {
             safety_floor_enabled: true,
             zero_snap_enabled: true,
             zero_snap_percent: 20.0,
+            // Off when the field is missing: a saved profile keeps behaving
+            // as it did. A new profile gets the heat guard (see below).
+            heat_guard_enabled: false,
+            heat_guard_temp_c: 90.0,
+            heat_guard_seconds: 15.0,
+            heat_guard_percent: 60.0,
+            start_help_enabled: false,
+            start_help_percent: 40.0,
+            start_help_seconds: 3.0,
+            calm_stops_enabled: false,
+            calm_stops_minutes: 10.0,
+            names: BTreeMap::new(),
             channels: Vec::new(),
         }
     }
@@ -166,6 +197,8 @@ impl Profile {
         let pt = CurvePoint::new;
         Self {
             name: "Quiet (MacBook-like)".into(),
+            heat_guard_enabled: true,
+            calm_stops_enabled: true,
             channels: vec![
                 ChannelConfig {
                     name: "CPU cooler".into(),
@@ -221,6 +254,8 @@ impl Profile {
         let pt = CurvePoint::new;
         Self {
             name: "Performance".into(),
+            heat_guard_enabled: true,
+            calm_stops_enabled: true,
             channels: vec![
                 ChannelConfig {
                     name: "CPU cooler".into(),
@@ -297,42 +332,50 @@ impl Profile {
         self.apply_tuning(&preset.capture_tuning());
     }
 
-    /// Copy every setting from `src` onto this profile IN PLACE, keeping the
-    /// channel objects themselves. The engine keys its per-channel state
-    /// (filters, kick, probe) off channel indices, so an edit must never swap
-    /// the profile out from under it: that would drop the averaging window and
-    /// restart every timer, turning a slider nudge into a measurement reset.
-    /// Extra channels in `src` are ignored; missing ones are left alone.
+    /// Take every setting from `src` but keep the number of channels: the
+    /// engine keys its per-channel state (averaging window, timers) by index,
+    /// and that state is evidence, not a setting. Extra channels in `src` are
+    /// ignored; missing ones are left alone.
     pub fn apply_settings(&mut self, src: &Profile) {
-        self.name = src.name.clone();
-        self.instant_apply_enabled = src.instant_apply_enabled;
-        self.telemetry_logging_enabled = src.telemetry_logging_enabled;
-        self.idle_kick_enabled = src.idle_kick_enabled;
-        self.idle_kick_stopped_seconds = src.idle_kick_stopped_seconds;
-        self.idle_kick_percent = src.idle_kick_percent;
-        self.idle_kick_seconds = src.idle_kick_seconds;
-        self.stop_probe_enabled = src.stop_probe_enabled;
-        self.stop_probe_run_seconds = src.stop_probe_run_seconds;
-        self.stop_probe_seconds = src.stop_probe_seconds;
-        self.stop_probe_stable_range_c = src.stop_probe_stable_range_c;
-        self.stop_probe_retry_seconds = src.stop_probe_retry_seconds;
-        self.stop_probe_max_temp_c = src.stop_probe_max_temp_c;
-        self.safety_floor_enabled = src.safety_floor_enabled;
-        self.zero_snap_enabled = src.zero_snap_enabled;
-        self.zero_snap_percent = src.zero_snap_percent;
-        for (dst, s) in self.channels.iter_mut().zip(src.channels.iter()) {
-            dst.name = s.name.clone();
-            dst.control_ids = s.control_ids.clone();
-            dst.sensor_ids = s.sensor_ids.clone();
-            dst.enabled = s.enabled;
-            dst.min_percent = s.min_percent;
-            dst.points = s.points.clone();
-            dst.averaging_seconds = s.averaging_seconds;
-            dst.hysteresis_c = s.hysteresis_c;
-            dst.step_down_hold_seconds = s.step_down_hold_seconds;
-            dst.step_down_steps = s.step_down_steps;
-            dst.slew_up_percent_per_sec = s.slew_up_percent_per_sec;
-            dst.slew_down_percent_per_sec = s.slew_down_percent_per_sec;
+        let mut next = src.clone();
+        next.channels.truncate(self.channels.len());
+        next.channels.extend(self.channels.drain(..).skip(next.channels.len()));
+        *self = next;
+    }
+
+    /// Pull every number back into the range that the rest of the program is
+    /// built for. A hand-edited file or a faulty client must not be able to
+    /// ask for a negative ramp or an endless window.
+    pub fn sanitize(&mut self) {
+        fn fit(v: &mut f64, lo: f64, hi: f64, fallback: f64) {
+            *v = if v.is_finite() { v.clamp(lo, hi) } else { fallback };
+        }
+        let d = Profile::default();
+        fit(&mut self.idle_kick_stopped_seconds, 1.0, 3600.0, d.idle_kick_stopped_seconds);
+        fit(&mut self.idle_kick_percent, 0.0, 100.0, d.idle_kick_percent);
+        fit(&mut self.idle_kick_seconds, 0.0, 600.0, d.idle_kick_seconds);
+        fit(&mut self.stop_probe_run_seconds, 1.0, 3600.0, d.stop_probe_run_seconds);
+        fit(&mut self.stop_probe_seconds, 1.0, 3600.0, d.stop_probe_seconds);
+        fit(&mut self.stop_probe_stable_range_c, 0.1, 20.0, d.stop_probe_stable_range_c);
+        fit(&mut self.stop_probe_retry_seconds, 0.0, 7200.0, d.stop_probe_retry_seconds);
+        fit(&mut self.stop_probe_max_temp_c, 30.0, 95.0, d.stop_probe_max_temp_c);
+        fit(&mut self.zero_snap_percent, 0.0, 100.0, d.zero_snap_percent);
+        fit(&mut self.heat_guard_temp_c, 60.0, 100.0, d.heat_guard_temp_c);
+        fit(&mut self.heat_guard_seconds, 1.0, 300.0, d.heat_guard_seconds);
+        fit(&mut self.heat_guard_percent, 20.0, 100.0, d.heat_guard_percent);
+        fit(&mut self.start_help_percent, 10.0, 100.0, d.start_help_percent);
+        fit(&mut self.start_help_seconds, 1.0, 30.0, d.start_help_seconds);
+        fit(&mut self.calm_stops_minutes, 1.0, 60.0, d.calm_stops_minutes);
+        let d = ChannelConfig::default();
+        for ch in &mut self.channels {
+            fit(&mut ch.min_percent, 0.0, 100.0, d.min_percent);
+            fit(&mut ch.averaging_seconds, 0.0, 600.0, d.averaging_seconds);
+            fit(&mut ch.hysteresis_c, 0.0, 30.0, d.hysteresis_c);
+            fit(&mut ch.step_down_hold_seconds, 0.0, 600.0, d.step_down_hold_seconds);
+            ch.step_down_steps = ch.step_down_steps.clamp(1, 5);
+            fit(&mut ch.slew_up_percent_per_sec, 0.1, 100.0, d.slew_up_percent_per_sec);
+            fit(&mut ch.slew_down_percent_per_sec, 0.1, 100.0, d.slew_down_percent_per_sec);
+            ch.points.retain(|p| p.temp_c.is_finite() && p.percent.is_finite());
         }
     }
 
@@ -354,28 +397,160 @@ impl Profile {
         }
     }
 
-    /// Load `profile.json`, falling back to the default preset on a missing,
-    /// corrupted, or channel-less file.
-    pub fn load_or_default(path: &Path) -> Self {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(p) = serde_json::from_str::<Profile>(&text) {
-                if !p.channels.is_empty() {
-                    return p;
-                }
-            }
+    fn read(path: &Path) -> Result<Self, ReadError> {
+        let text = std::fs::read_to_string(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ReadError::Missing,
+            _ => ReadError::Unreadable(e.to_string()),
+        })?;
+        let mut p: Profile = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| ReadError::Unreadable(e.to_string()))?;
+        if p.channels.is_empty() {
+            return Err(ReadError::Unreadable("it has no channels".into()));
         }
-        Self::mac_book_like()
+        p.sanitize();
+        Ok(p)
     }
 
-    /// Write the profile as pretty JSON. The caller owns read-only policy
-    /// (a simulation run must never write the real config).
+    /// Load `profile.json`. A file that cannot be read is moved aside, never
+    /// written over, and the copy of the last good save takes its place; only
+    /// without that copy does the default preset start. The curves and the
+    /// manual header assignments of a user do not come back by themselves.
+    pub fn load(path: &Path) -> Loaded {
+        let why = match Self::read(path) {
+            Ok(profile) => return Loaded { profile, note: None },
+            Err(ReadError::Missing) => None,
+            Err(ReadError::Unreadable(why)) => Some(why),
+        };
+        let mut note = why.map(|why| {
+            let aside = path.with_extension("damaged.json");
+            let kept = std::fs::rename(path, &aside).is_ok();
+            format!(
+                "the profile could not be read ({why}){}",
+                if kept { format!("; it is kept as {}", aside.display()) } else { String::new() }
+            )
+        });
+        if let Ok(profile) = Self::read(&backup_path(path)) {
+            let what = "the last good copy of the profile is in use";
+            note = Some(note.map_or(what.to_string(), |n| format!("{n}; {what}")));
+            return Loaded { profile, note };
+        }
+        Loaded { profile: Self::mac_book_like(), note }
+    }
+
+    /// Write the profile as pretty JSON. The new text goes to a file of its
+    /// own first and then takes the name in one step, so a power cut leaves
+    /// the old profile or the new one, never half of one. The previous
+    /// version stays as the backup copy. The caller owns read-only policy (a
+    /// simulation run must never write the real config).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let json = serde_json::to_string_pretty(self).expect("profile serializes");
-        std::fs::write(path, json)
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+        }
+        // Only a file that still reads as a profile may become the backup.
+        if Self::read(path).is_ok() {
+            let _ = std::fs::copy(path, backup_path(path));
+        }
+        std::fs::rename(&tmp, path)
     }
+
+    /// What changed between two versions of a profile, as short phrases for
+    /// the journal ("CPU cooler: averaging 80 s → 70 s").
+    pub fn changes_from(&self, old: &Profile) -> Vec<String> {
+        fn n(v: f64) -> String {
+            if (v - v.round()).abs() < 0.05 { format!("{v:.0}") } else { format!("{v:.1}") }
+        }
+        fn curve(points: &[CurvePoint]) -> String {
+            points.iter().map(|p| format!("{}°:{}%", n(p.temp_c), n(p.percent))).collect::<Vec<_>>().join(" ")
+        }
+        let mut out = Vec::new();
+        let mut num = |what: String, a: f64, b: f64, unit: &str| {
+            if (a - b).abs() > 1e-9 {
+                out.push(format!("{what} {}{unit} → {}{unit}", n(a), n(b)));
+            }
+        };
+        num("stop below".into(), old.zero_snap_percent, self.zero_snap_percent, "%");
+        num("heat guard from".into(), old.heat_guard_temp_c, self.heat_guard_temp_c, "°");
+        num("heat guard after".into(), old.heat_guard_seconds, self.heat_guard_seconds, " s");
+        num("heat guard speed".into(), old.heat_guard_percent, self.heat_guard_percent, "%");
+        num("start help speed".into(), old.start_help_percent, self.start_help_percent, "%");
+        num("start help time".into(), old.start_help_seconds, self.start_help_seconds, " s");
+        num("calm stops".into(), old.calm_stops_minutes, self.calm_stops_minutes, " min");
+        num("kick after".into(), old.idle_kick_stopped_seconds, self.idle_kick_stopped_seconds, " s");
+        num("kick speed".into(), old.idle_kick_percent, self.idle_kick_percent, "%");
+        num("kick time".into(), old.idle_kick_seconds, self.idle_kick_seconds, " s");
+        num("steady before a trial stop".into(), old.stop_probe_run_seconds, self.stop_probe_run_seconds, " s");
+        num("trial stop length".into(), old.stop_probe_seconds, self.stop_probe_seconds, " s");
+        num("trial stop band".into(), old.stop_probe_stable_range_c, self.stop_probe_stable_range_c, "°");
+        num("trial stop retry".into(), old.stop_probe_retry_seconds, self.stop_probe_retry_seconds, " s");
+        num("no trial stops above".into(), old.stop_probe_max_temp_c, self.stop_probe_max_temp_c, "°");
+        for (a, b) in old.channels.iter().zip(&self.channels) {
+            let c = |what: &str| format!("{}: {what}", b.name);
+            num(c("averaging"), a.averaging_seconds, b.averaging_seconds, " s");
+            num(c("hysteresis"), a.hysteresis_c, b.hysteresis_c, "°");
+            num(c("step-down hold"), a.step_down_hold_seconds, b.step_down_hold_seconds, " s");
+            num(c("step down after"), a.step_down_steps.into(), b.step_down_steps.into(), " steps");
+            num(c("ramp up"), a.slew_up_percent_per_sec, b.slew_up_percent_per_sec, " %/s");
+            num(c("ramp down"), a.slew_down_percent_per_sec, b.slew_down_percent_per_sec, " %/s");
+            num(c("never below"), a.min_percent, b.min_percent, "%");
+        }
+        for (what, a, b) in [
+            ("instant apply", old.instant_apply_enabled, self.instant_apply_enabled),
+            ("recording", old.telemetry_logging_enabled, self.telemetry_logging_enabled),
+            ("stopped-fan kick", old.idle_kick_enabled, self.idle_kick_enabled),
+            ("trial stops", old.stop_probe_enabled, self.stop_probe_enabled),
+            ("safety floor", old.safety_floor_enabled, self.safety_floor_enabled),
+            ("stop instead of slow", old.zero_snap_enabled, self.zero_snap_enabled),
+            ("heat guard", old.heat_guard_enabled, self.heat_guard_enabled),
+            ("start help", old.start_help_enabled, self.start_help_enabled),
+            ("calm stops", old.calm_stops_enabled, self.calm_stops_enabled),
+        ] {
+            if a != b {
+                out.push(format!("{what} {}", if b { "on" } else { "off" }));
+            }
+        }
+        for (a, b) in old.channels.iter().zip(&self.channels) {
+            if a.points != b.points {
+                out.push(format!("{}: curve {}", b.name, curve(&b.points)));
+            }
+            if a.sensor_ids != b.sensor_ids {
+                out.push(format!("{}: sensors {}", b.name, b.sensor_ids.join(", ")));
+            }
+            if a.control_ids != b.control_ids {
+                out.push(format!("{}: fans {}", b.name, b.control_ids.join(", ")));
+            }
+            if a.enabled != b.enabled {
+                out.push(format!("{}: {}", b.name, if b.enabled { "enabled" } else { "disabled" }));
+            }
+        }
+        if old.names != self.names {
+            out.push("names of sensors and fans".into());
+        }
+        out
+    }
+}
+
+/// A loaded profile, and what the journal should say when it is not simply
+/// the file that was asked for.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub profile: Profile,
+    pub note: Option<String>,
+}
+
+enum ReadError {
+    Missing,
+    Unreadable(String),
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("backup.json")
 }
 
 #[cfg(test)]
@@ -569,5 +744,87 @@ mod tests {
         ] {
             assert!(json.contains(key), "missing {key} in {json}");
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fan-curves-profile-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_profile_is_kept_and_the_last_good_one_is_used() {
+        let dir = scratch("damaged");
+        let path = dir.join("profile.json");
+        let mut p = Profile::mac_book_like();
+        p.name = "Custom".into();
+        p.channels[0].control_ids = vec!["cpu".into(), "pump, by hand".into()];
+        p.save(&path).unwrap();
+        p.channels[0].averaging_seconds = 70.0;
+        p.save(&path).unwrap(); // the first version becomes the backup
+        assert!(Profile::load(&path).note.is_none());
+
+        // Half a file, as after a power cut in an old version.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, &text[..text.len() / 2]).unwrap();
+        let loaded = Profile::load(&path);
+        assert_eq!(loaded.profile.channels[0].control_ids.len(), 2, "the manual header survives");
+        assert!(loaded.note.unwrap().contains("last good copy"));
+        assert!(dir.join("profile.damaged.json").exists(), "nothing of the user's is thrown away");
+
+        // The next save must not make a backup out of anything damaged.
+        loaded.profile.save(&path).unwrap();
+        assert!(Profile::load(&path).note.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_start_has_no_file_and_no_complaint() {
+        let dir = scratch("first");
+        let loaded = Profile::load(&dir.join("profile.json"));
+        assert!(loaded.note.is_none());
+        assert_eq!(loaded.profile.name, "Quiet (MacBook-like)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absurd_numbers_are_pulled_back() {
+        let mut p = Profile::mac_book_like();
+        p.channels[0].slew_up_percent_per_sec = -5.0;
+        p.channels[0].averaging_seconds = f64::INFINITY;
+        p.channels[0].step_down_steps = 0;
+        p.channels[1].points.push(CurvePoint::new(f64::NAN, 10.0));
+        p.heat_guard_temp_c = 5.0;
+        p.sanitize();
+        assert_eq!(p.channels[0].slew_up_percent_per_sec, 0.1);
+        assert_eq!(p.channels[0].averaging_seconds, 20.0);
+        assert_eq!(p.channels[0].step_down_steps, 1);
+        assert_eq!(p.channels[1].points.len(), 8);
+        assert_eq!(p.heat_guard_temp_c, 60.0);
+        // What the presets ship is untouched.
+        let mut q = Profile::mac_book_like();
+        q.sanitize();
+        assert_eq!(q.capture_tuning(), Profile::mac_book_like().capture_tuning());
+    }
+
+    #[test]
+    fn changes_are_told_in_plain_words() {
+        let old = Profile::mac_book_like();
+        let mut new = old.clone();
+        assert!(new.changes_from(&old).is_empty());
+        new.channels[0].averaging_seconds = 70.0;
+        new.channels[1].step_down_steps = 2;
+        new.channels[1].points[1].percent = 7.0;
+        new.heat_guard_enabled = false;
+        assert_eq!(
+            new.changes_from(&old),
+            [
+                "CPU cooler: averaging 90 s → 70 s",
+                "Case fans: step down after 1 steps → 2 steps",
+                "heat guard off",
+                "Case fans: curve 20°:0% 40°:7% 42°:10% 60°:20% 70°:40% 75°:60% 82°:82% 86°:100%",
+            ]
+        );
     }
 }

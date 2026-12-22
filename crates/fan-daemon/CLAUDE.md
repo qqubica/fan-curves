@@ -1,35 +1,58 @@
-# fan-daemon — the resident process and the Windows backends
+# fan-daemon — the resident part and the Windows backends
 
 The control behaviour itself is in `crates/fan-core/CLAUDE.md`. Installation and the logon tasks are in `windows/CLAUDE.md`.
 
-## Daemon
+## Three processes, one program
 
-- Flags: `--sim`, `--no-apply`, `--verbose`, `--ticks N`, `--profile <path>`,
-  `--probe` (read-only inventory dump), `--selftest-write HEADER [%]`,
-  `--selftest-gpu FAN [%]`, `--install-autostart` / `--uninstall-autostart`,
-  `--send <command word or JSON>`. Anything else is an error.
-- Without `--sim` a daemon that finds no hardware backend exits; it never
-  falls back to simulation. On Windows it also refuses to start without the
-  motherboard backend (GPU-only is not a supported mode).
-- Console output is CHANGES ONLY (fan on/off, target steps, reason
-  transitions minus pure None↔Ramp flips); `--verbose` prints every tick. No
-  async runtime — one thread and a jittered sleep is the whole scheduler.
-- **IPC**: local socket `fan-curves-daemon.sock` (named pipe on Windows),
-  line-delimited JSON, one request line → one reply line. Commands: `ping`,
-  `status`, `profile`, `inventory`, `history`, `clear_history`,
-  `update_profile`, `preset`, `apply`, `pause`, `set_fixed_speed`
-  (`"percent"`: 1–100, or null for off), `set_fans_stopped`, `toggle_fans_stopped`,
-  `set_autostart`, `shutdown` (list with reply shapes at
-  the top of `ipc.rs`).
-- **Read-only commands never take the engine lock.** A tick holds it through
-  ~600 ms of EC write handshakes, so `ping`/`status`/`profile`/`inventory`
-  answer from `Shared::view`, republished after every tick and every mutating
-  command; the autostart state is a cached background check. Lock order:
-  engine, then view (`docs/lessons/ipc-reads-never-wait-for-the-tick.md`).
+```text
+fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
+  └ --engine           run.rs        ticks, answers clients (ipc.rs, shared.rs), records (record.rs)
+      └ --gpu-host     gpu.rs, nvml.rs   the only process that loads nvml.dll
+```
+
+- **Why.** The chip keeps the last duty for ever. When a fault inside nvml.dll
+  killed the daemon (2026-11-13), idle fans stayed idle on a PC that nobody
+  watched. Now the GPU library cannot take the engine down, and when the engine
+  crashes or hangs, the guardian gives the headers back and starts it again
+  (after 2 s, then 4 s, up to a minute, for ever).
+- The engine beats every 5 s on its standard output; three waits of 8 s without
+  a beat are a hang. `bye <code>` says that it gave everything back itself. **A
+  process that ends without `bye` has crashed, whatever its exit code**: Task
+  Manager ends a process with code 1.
+- Each child ends in good order when its parent's end of the pipe closes, so
+  nothing outlives anything. The GPU host then returns the fans to the driver.
+- A paused engine that crashes comes back paused.
+- `--sim`, `--verbose`, `--ticks` and `--no-apply` run without a guardian;
+  `--sim --guard` tries the guardian out. On Linux the service manager is the
+  guardian.
+- **The socket is bound before anything touches the hardware**, so a second
+  daemon can never write to a fan.
+- `firmware.json` holds what the BIOS had in each header for as long as this
+  program has it. Without it a restart after a crash would take our own last
+  duty for the BIOS's and "give back" a frozen fan. It is written before the
+  first write to the chip, belongs to one boot, and goes away with the headers.
+- `os.rs`: the hidden top-level window that hears sleep, wake-up and shutdown
+  (a message-only window does not get those). On shutdown the engine gives the
+  fans back before Windows ends it. High priority class: the log of 2026-12-21
+  has gaps of ten seconds without a tick while builds ran.
+
+## The daemon
+
+- `fan-daemon --help` lists the commands. `--journal [HOURS]` prints what happened, `--export [HOURS]` the
+  history as CSV. The self-tests refuse to run beside a daemon.
+- Without `--sim` a daemon that finds no hardware ends; it never falls back to
+  a simulation. It needs the motherboard; the GPU may come later or not at all.
+- **IPC**: local socket `fan-curves-daemon.sock` (named pipe on Windows), one
+  JSON line per request and per answer. All types are in `fan_core::proto`.
+  `status` with `after` waits for the next state (3 s at most), so a client
+  shows each tick the moment it exists and polls nothing.
+- **Read-only commands never take the engine lock.** They answer from
+  `Shared::view`, which every tick and every command republishes. Lock order:
+  engine, record, view (`docs/lessons/ipc-reads-never-wait-for-the-tick.md`).
 - **No file write per tick.** The daemon is resident, so anything it writes
-  every second keeps the drive from going idle and puts it at the top of the
-  disk-activity list of an idle PC. History and telemetry both batch
-  (below); keep it that way when adding a log.
+  every second keeps the drive from going idle. History: one chunk every ten
+  minutes. Profile: once an edit has settled for a second. Journal: a line when
+  something happens.
 - **Edits go through `update_profile`**, which applies settings in place and
   keeps filter state. Nothing may swap the engine's profile wholesale — that
   turns a slider nudge into an averaging-window reset.
@@ -37,44 +60,19 @@ The control behaviour itself is in `crates/fan-core/CLAUDE.md`. Installation and
   the UI and tray are not, and the default DACL of a high-integrity pipe
   locks them out. `D:(A;;GA;;;IU)` grants Interactive Users (not Everyone, so
   a service or remote session cannot command the fans).
-- **History is daemon-owned**: one `HistorySample` per channel per tick into
-  the two-tier store (exact 600-sample ring + a spill file of 14-byte
-  quantized records, delete-on-close, compacted to the newest ~24 h, silent
-  RAM-only degradation on any file error). Records go to the spill file in
-  batches of 600 (one 8 KB write per channel every 10–15 minutes); a read
-  that needs the waiting batch writes it out first. `status` carries per-channel
-  `{first,total}` bounds; `history` pages by absolute index (≤ 4096 per
-  reply, compact `[wall,avg,raw,out,cpu,gpu]` rows, nulls for missing
-  readings). The UI only mirrors it.
-- **CPU and GPU clock** (`HardwareBackend::cpu_clock_ghz` / `gpu_clock_ghz`,
-  GHz): every history sample of every channel carries both. The CPU clock is
-  the effective speed of all cores, boost included: PDH `Processor
-  Frequency × % Processor Performance` of `Processor Information(_Total)`
-  (`fan-daemon/src/cpuclock.rs`), the numbers of Task Manager's "Speed".
-  The counters are added by their English names (`PdhAddEnglishCounterW`;
-  this PC runs pl-PL, so `Get-Counter` with English names fails) and read
-  with `PDH_FMT_NOCAP100` (the percentage goes above 100 under boost).
-  `Win32_Processor.CurrentClockSpeed` reads a constant 4300 MHz here, so it
-  cannot show boost. Linux: mean of `cpufreq/scaling_cur_freq`. The GPU clock
-  is NVML `nvmlDeviceGetClockInfo` (graphics clock, the fastest GPU), an
-  optional symbol whose failure only leaves a gap. A clock is never a sensor:
-  no channel can be driven by it, and it is not in the telemetry CSV. The
-  spill file stores clocks as whole MHz.
-
-- **Telemetry** (`<config>/logs/`, switch `TelemetryLoggingEnabled`):
-  `telemetry-YYYY-MM-DD.csv`, one row per channel per tick with every
-  controller input and output, daily rotation, 7 days kept — the trailing
-  `rpm_per_header` column carries every assigned header's rpm (`rpm` alone is
-  only the first and hides a single stalled fan); `behavior.txt` (4 MB cap)
-  with changes only plus a full settings line whenever a knob moves. A
-  behavior line is written to disk at once and takes the CSV rows up to that
-  moment with it; without one the CSV rows wait in memory for up to 60 s
-  (a fault that kills the daemon loses that much of the CSV). UTF-8
-  WITH BOM (PowerShell 5.1 mangles °/· otherwise). The first failed write
-  disables logging for the session; it must never take the engine down. The
-  UTC offset is captured once at startup, so a DST flip shifts timestamps
-  until restart. The CSV header is written when the day's file is created — a
-  schema change needs that file deleted.
+- **A simulation leaves nothing behind**: built-in profile, history in a
+  temporary folder. It first lives through a simulated day at full speed, so
+  the history and the previews have something to show.
+- `import.rs` turns the CSV logs of version 0.4 into history on the first start
+  and leaves the files alone. `legacy.rs` answers the old window's `history`
+  command and goes away together with that window.
+- **CPU clock** (`cpuclock.rs`): PDH `Processor Frequency × % Processor
+  Performance` of `Processor Information(_Total)`, the numbers of Task Manager's
+  "Speed". The counters are added by their English names
+  (`PdhAddEnglishCounterW`; this PC runs pl-PL) and read with
+  `PDH_FMT_NOCAP100` (the percentage goes above 100 under boost).
+  `Win32_Processor.CurrentClockSpeed` reads a constant 4300 MHz here. Clocks are
+  history only: no channel can be driven by one.
 
 ## Hardware backends
 
@@ -89,35 +87,49 @@ The control behaviour itself is in `crates/fan-core/CLAUDE.md`. Installation and
   0x4x); **`ioctl_find_bars` must run while still in config mode** or every
   later port read is ACCESS_DENIED; EC window at `base+4/5/6` with the
   wait-for-0xFF / force-after-500 ms / always-release-to-0xFF page handshake;
-  temps `0x100+2i`, tach `0x140+2i`, duty `0x160+i`. A PWM write is
-  `0xA01=0x80 → 50 ms → set bit i in 0xA00 → 0xA28+i=duty → 0xA01=0x40 →
-  50 ms`; the firmware's mode bit and command byte are saved on first write
-  and restored on release.
-- `0xA28+i` is the COMMAND byte and the proof a write landed; `0x160+i` is
-  the EC's actual output duty and legitimately reads 0 on a header with
-  nothing attached. `0xA00` reads 0xFF on this board (every channel "manual"
-  from the BIOS), so the mode-bit step is a no-op and the restore leaves it.
-  All eight headers are exposed; a FANOUT_CFG capability probe hid two real
-  ones.
+  temps `0x100+2i`, what each slot measures `0x1A0+i`, tach `0x140+2i`, duty
+  `0x160+i`. A PWM write is `0xA01=0x80 → 50 ms → set bit i in 0xA00 →
+  0xA28+i=duty → 0xA01=0x40 → 50 ms`.
+- **One config phase carries every header of a tick**, and an unchanged duty is
+  not written at all. One phase per header, as before, cost 600 ms of every
+  second. If a board takes only one header per phase, the read-back shows it
+  and the driver changes to that by itself.
+- **Everything is read back, every tick.** `0xA28+i` is the COMMAND byte and the
+  proof a write landed; `0x160+i` is the EC's actual output duty and
+  legitimately reads 0 on a header with nothing attached. A command that
+  something else changed is set again and reported.
+- A header counts as lost only after three misses in a row: when the bus is
+  busy for a tick, the chip still holds our last duty. A reading older than 5 s
+  is no reading.
+- `0xA00` reads 0xFF on this board (every channel "manual" from the BIOS), so
+  the mode-bit step is a no-op and the restore leaves it. All eight headers are
+  exposed; a FANOUT_CFG capability probe hid two real ones.
+- **The chip's own table names the temperature slots.** The names of other tools
+  come from another maker's board: here "CPU" is a thermistor on the board, and
+  "PCH" is the CPU (`docs/this-pc.md`).
 - **CPU temps over SMN**: Tctl `0x59800` (>>21 ×0.125, −49 on range/tj bits),
   CCDs `0x59B08+4n` (&0xFFF ×0.125 −305).
 - **Bus mutexes** `Global\Access_ISABUS.HTP.Method` and `Global\Access_PCI`
   are held around every sequence. A busy bus SKIPS the operation (never write
-  unlocked), except handback, which waits 1 s.
-- **Tach floor**: the NCT6686D reads 0 rpm below roughly 300 rpm. A zero read
-  proves a stopped fan only when the expected speed is well above that.
-- `fan-daemon --selftest-write 7 40` (elevated; header 7 has no fan and is in
-  no channel) drives one header and dumps all eight channels before, after
-  and after restore.
+  unlocked), except handback, which waits 1 s and stays owed until it lands.
+- **Tach floor**: the NCT6686D counts one turn in at most 2048 × 100 µs, so it
+  reads 0 rpm below 293. A zero proves a stopped fan only when the expected
+  speed is well above that.
+- **The protocol is tested against a fake chip** (`nct6686.rs`, `FakeEc`): failing
+  port accesses, a chip that takes one header per phase, a crash in between.
+  Extend that before you change a sequence.
+- `fan-daemon --selftest-write 7 40` (elevated, no daemon running; header 7 has
+  no fan and is in no channel) drives one header and prints the whole chip
+  before, after and after restore. `--probe` prints the same without a write.
 - **NVML** (`docs/lessons/gpu-capability-verification.md`): controls come
   from the driver-reported fan endpoints, not the blade count — this
   three-fan RTX 5080 reports two. A reported range does not prove writes
-  work; a failed write restores automatic control and disables that fan for
-  the session, and `applied` is reported only after a successful write.
+  work; a failed write gives the fan to the driver for a minute, and
+  `applied` is reported only after a successful write.
   **A 0 % GPU target means driver automatic control** and is shown as such:
   this card accepts manual 0 % but keeps spinning at ~1,400 rpm, so the
-  firmware's own policy owns zero-rpm idle. Positive targets go out unchanged.
-  Only current temperatures the driver actually supports are exposed
-  (thresholds are not sensors); here that is the GPU core only.
-  `fan-daemon --selftest-gpu 0 50` is the bounded write test — never run it
-  beside a daemon that owns the fans.
+  driver's own policy owns zero-rpm idle. It is not in a hurry: this card's fans
+  can keep turning at 29 °C. Positive targets go out unchanged. The policy
+  (`nvmlDeviceGetFanControlPolicy_v2`) is read back every tick, because a driver
+  reset takes the fans without a word.
+  `fan-daemon --selftest-gpu 0 50` is the bounded write test.

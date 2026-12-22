@@ -1195,7 +1195,7 @@ pub fn describe(s: &ChannelStatus) -> String {
         OutputReason::StopProbe => "trial stop — is this fan needed?".into(),
         OutputReason::FixedSpeed => format!("fixed speed override ({:.0}%)", s.output_percent),
         OutputReason::FansStopped => "fans stopped override".into(),
-        OutputReason::None => String::new(),
+        _ => fan_core::journal::why(s).unwrap_or_default(),
     }
 }
 

@@ -62,6 +62,13 @@ impl FanCurve {
         }
     }
 
+    /// The lowest level that keeps a fan running, when levels below `snap`
+    /// count as a stop. 0 when the curve has none.
+    pub fn lowest_running(&self, snap: f64) -> f64 {
+        let running = self.points.iter().map(|p| p.percent).filter(|p| *p > 0.01 && *p >= snap);
+        running.min_by(f64::total_cmp).unwrap_or(0.0)
+    }
+
     /// Staircase evaluation: each point starts a band — at or above its
     /// temperature the fan runs at that point's level, flat, until the next
     /// point's temperature.

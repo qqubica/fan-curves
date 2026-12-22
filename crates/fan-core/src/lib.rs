@@ -8,19 +8,32 @@
 //! committed reference traces.
 
 pub mod backend;
+pub mod calm;
+pub mod client;
+pub mod clock;
+pub mod controller;
 pub mod curve;
 pub mod engine;
 pub mod filter;
+pub mod gate;
+pub mod guard;
+pub mod health;
 pub mod history;
 pub mod hwmon;
 pub mod icon;
+pub mod journal;
 pub mod kick;
 pub mod probe;
 pub mod profile;
+pub mod proto;
 pub mod rng;
 pub mod sim;
+pub mod start;
+pub mod store;
+pub mod whatif;
 
-pub use backend::{HardwareBackend, HwControl, HwSensor};
+pub use backend::{ControlTruth, HardwareBackend, HwControl, HwSensor, SensorKind, SensorRole};
+pub use controller::{ChannelController, Decision};
 
 /// Name of the daemon's local IPC socket (named pipe on Windows). One place,
 /// shared by the daemon, the UI and the tray, so the three cannot drift apart.
@@ -32,7 +45,9 @@ pub fn ipc_socket_name() -> String {
     std::env::var("FAN_CURVES_SOCKET").unwrap_or_else(|_| "fan-curves-daemon.sock".into())
 }
 pub use curve::{CurvePoint, FanCurve};
-pub use engine::{ChannelStatus, FanEngine, GuardTrip, OutputReason, STOP_ALL_MAX_TEMP_C};
+pub use engine::{
+    ChannelStatus, DieTemps, FanEngine, FixedUntil, GuardTrip, OutputReason, STOP_ALL_MAX_TEMP_C,
+};
 pub use filter::ResponseFilter;
 pub use kick::IdleKick;
 pub use probe::StopProbe;

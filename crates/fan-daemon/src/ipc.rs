@@ -1,711 +1,437 @@
-//! IPC endpoint for the on-demand UI (and CLI): a local socket — named pipe on
-//! Windows, Unix socket elsewhere — speaking line-delimited JSON. One request
-//! line in, one response line out; connections may pipeline.
+//! The daemon's end of the socket. The language is in `fan_core::proto`.
 //!
-//! Commands (read-only ones answer from the published view and never wait for
-//! a tick — see [`Shared::view`]):
-//!   {"cmd":"ping"}                     → version, backend, simulated
-//!   {"cmd":"status"}                   → applying, fixed_speed, fans_stopped, profile name, the latest tick's
-//!                                        channel statuses, and per-channel history {first,total}
-//!                                        so a client knows how far behind its mirror is
-//!   {"cmd":"profile"}                  → the full profile (same schema as profile.json)
-//!   {"cmd":"inventory"}                → every sensor and control with its live reading,
-//!                                        plus backend, config path and autostart state
-//!   {"cmd":"history","channel":N,"start":S,"count":C} → up to C samples from absolute
-//!                                        index S (clamped to what is retained; the reply
-//!                                        says where the samples really start); a row is
-//!                                        [wall, avg|null, raw|null, out%, cpu GHz|null, gpu GHz|null]
-//!   {"cmd":"clear_history"}            → wipe every channel's recorded history
-//!   {"cmd":"update_profile","profile":…} → apply edited settings in place and save
-//!   {"cmd":"preset","name":"quiet"|"performance"} → adopt tuning, keep assignments
-//!   {"cmd":"apply"} / {"cmd":"pause"}  → start/stop writing PWM (pause = BIOS control)
-//!   {"cmd":"set_fixed_speed","percent":1..100|null} → temporary fixed-speed override
-//!                                        (null = off; 100 = every discovered control;
-//!                                        below 100 only owned fans, ends itself at the stop guard)
-//!   {"cmd":"set_fans_stopped","enabled":true|false} → temporary 0% override of every
-//!                                        fan a channel owns (ends itself at the stop guard)
-//!   {"cmd":"toggle_fans_stopped"}      → atomically flip the temporary stop
-//!   (the override commands reply with the actual fixed_speed (null = off) and fans_stopped)
-//!   {"cmd":"set_autostart","enabled":true|false} → register/remove the logon tasks
-//!   {"cmd":"shutdown"}                 → hand the headers back and exit
-//!
-//! Binding the socket also serves as the single-instance check: a second daemon
-//! fails to create the listener and exits.
+//! Binding the socket is also the check for a second daemon: it fails while
+//! one runs. That comes before anything touches the hardware.
 
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
 
+use fan_core::journal::{self, Kind};
+use fan_core::proto::{Ack, JournalReply, Overrides, ProfileReply, Recent, Request};
+use fan_core::{FixedUntil, GuardTrip, Profile};
 use interprocess::local_socket::traits::{ListenerExt as _, Stream as _};
-use interprocess::local_socket::{
-    GenericNamespaced, Listener, ListenerOptions, Stream, ToNsName,
-};
-use serde::Deserialize;
+use interprocess::local_socket::{GenericNamespaced, Listener, ListenerOptions, Stream, ToNsName};
+use serde::Serialize;
 use serde_json::json;
 
-use fan_core::backend::SensorKind;
-use fan_core::history::ChannelHistory;
-use fan_core::{ChannelStatus, FanEngine, GuardTrip, HardwareBackend as _, Profile};
+use crate::legacy;
+use crate::shared::Shared;
 
-use crate::telemetry::TelemetryLog;
-use crate::Backend;
-
-/// The most samples one `history` reply will carry (~110 KB of JSON); a
-/// backfilling client loops until it has caught up.
-const HISTORY_CHUNK: usize = 4096;
-
-/// How old the cached start-with-Windows state may get before an inventory
-/// request triggers a background re-check.
+/// The daemon runs elevated and its clients do not, and the default rights of
+/// an elevated process's pipe lock them out. So the pipe says who may use it:
+///   D:(A;;GA;;;IU)  allow, everything, interactive users
+/// Interactive, not everyone: a service or a remote session cannot command
+/// the fans.
 #[cfg(windows)]
-const AUTOSTART_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Everything the tick loop and the IPC handlers share.
-///
-/// Lock order: `engine` before `view`. Read-only commands take `view` (and
-/// `latest`/`history`) and never `engine`.
-pub struct Shared {
-    pub engine: Mutex<FanEngine<Backend>>,
-    /// What the read-only commands answer from, republished after every tick
-    /// and every command that changes the engine. A tick holds the engine lock
-    /// through the header writes (two 50 ms EC handshake waits per header, so
-    /// ~600 ms on this board), and a `status` that waited for it took most of
-    /// a second; a UI opening paid that several times over before it could
-    /// show anything.
-    pub view: Mutex<View>,
-    /// Start-with-Windows state. Checking it spawns `schtasks`, far too slow
-    /// for the UI's once-a-second inventory poll, so replies use this copy.
-    pub autostart: Arc<Mutex<AutostartCache>>,
-    pub latest: Mutex<Vec<ChannelStatus>>,
-    /// Per-channel strip history, recorded every tick. The daemon is the only
-    /// resident process, so this is the only place a sample can survive while
-    /// no UI window is open — the UI backfills its mirror from here on connect
-    /// instead of starting the strip from scratch.
-    pub history: Mutex<Vec<ChannelHistory>>,
-    pub telemetry: Mutex<TelemetryLog>,
-    pub profile_path: std::path::PathBuf,
-    pub read_only: bool,
-    /// Set by Ctrl+C or the `shutdown` command; the tick loop exits on it and
-    /// hands the headers back to the BIOS.
-    pub stop: AtomicBool,
-}
-
-impl Shared {
-    pub fn new(
-        engine: FanEngine<Backend>,
-        telemetry: TelemetryLog,
-        profile_path: std::path::PathBuf,
-        read_only: bool,
-        autostart: AutostartCache,
-    ) -> Self {
-        Self {
-            view: Mutex::new(View::of(&engine)),
-            engine: Mutex::new(engine),
-            autostart: Arc::new(Mutex::new(autostart)),
-            latest: Mutex::new(Vec::new()),
-            history: Mutex::new(Vec::new()),
-            telemetry: Mutex::new(telemetry),
-            profile_path,
-            read_only,
-            stop: AtomicBool::new(false),
-        }
-    }
-
-    /// Refresh the read-only view. Call with the engine lock held, after
-    /// anything that changed the engine.
-    pub fn publish(&self, engine: &FanEngine<Backend>) {
-        *self.view.lock().unwrap() = View::of(engine);
-    }
-}
-
-/// Engine state as of the last tick or command (see [`Shared::view`]).
-pub struct View {
-    simulated: bool,
-    backend: String,
-    applying: bool,
-    fixed_speed: Option<u8>,
-    fans_stopped: bool,
-    profile: Profile,
-    sensors: Vec<serde_json::Value>,
-    controls: Vec<serde_json::Value>,
-}
-
-impl View {
-    fn of(engine: &FanEngine<Backend>) -> Self {
-        let hw = engine.backend();
-        // Readings come from the backend's last update, so a copy taken right
-        // after the tick is exactly as fresh as asking the backend later.
-        let sensors = hw
-            .sensors()
-            .iter()
-            .map(|s| {
-                json!({
-                    "id": s.id,
-                    "name": s.name,
-                    "kind": match s.kind { SensorKind::Temp => "temp", SensorKind::Rpm => "rpm" },
-                    "value": hw.read_value(&s.id),
-                })
-            })
-            .collect();
-        let controls = hw
-            .controls()
-            .iter()
-            .map(|c| json!({ "id": c.id, "name": c.name, "rpm": hw.read_control_rpm(&c.id) }))
-            .collect();
-        Self {
-            simulated: hw.is_simulated(),
-            backend: hw.description().to_string(),
-            applying: engine.applying(),
-            fixed_speed: engine.fixed_speed(),
-            fans_stopped: engine.fans_stopped(),
-            profile: engine.profile().clone(),
-            sensors,
-            controls,
-        }
-    }
-}
-
-/// Autostart exists on Windows only; elsewhere this stays "not installed".
-#[derive(Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub struct AutostartCache {
-    /// The start-with-Windows tasks are registered.
-    pub installed: bool,
-    checked: Option<Instant>,
-    refreshing: bool,
-}
-
-impl AutostartCache {
-    pub fn checked(installed: bool) -> Self {
-        Self { installed, checked: Some(Instant::now()), refreshing: false }
-    }
-}
-
-/// Re-check the task state on a background thread when the cached copy is
-/// stale. The request that noticed keeps the old answer; the next poll gets
-/// the new one.
-fn refresh_autostart_if_stale(cache: &Arc<Mutex<AutostartCache>>) {
-    #[cfg(windows)]
-    {
-        let mut c = cache.lock().unwrap();
-        let fresh = c.checked.is_some_and(|t| t.elapsed() < AUTOSTART_TTL);
-        if fresh || c.refreshing {
-            return;
-        }
-        c.refreshing = true;
-        drop(c);
-        let cache = Arc::clone(cache);
-        std::thread::spawn(move || {
-            let installed = crate::autostart::installed();
-            *cache.lock().unwrap() = AutostartCache::checked(installed);
-        });
-    }
-    #[cfg(not(windows))]
-    let _ = cache;
-}
-
-/// The daemon runs ELEVATED (Super I/O access needs it) while the UI is a
-/// normal user process, and a named pipe created by a high-integrity process
-/// gets a default DACL a medium-integrity client cannot open — the UI would
-/// see nothing but "access denied". So on Windows the pipe is created with an
-/// explicit descriptor granting the interactive user full access:
-///   D:(A;;GA;;;IU)  — allow, generic-all, Interactive Users
-/// Interactive (rather than Everyone) keeps it to whoever is logged in at the
-/// console; a service account or remote session cannot command the fans.
-#[cfg(windows)]
-fn listener_options<'a>(name: interprocess::local_socket::Name<'a>) -> ListenerOptions<'a> {
+fn options(name: interprocess::local_socket::Name<'_>) -> ListenerOptions<'_> {
     use interprocess::os::windows::local_socket::ListenerOptionsExt;
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-
-    let opts = ListenerOptions::new().name(name);
-    let sddl = widestring::U16CString::from_str("D:(A;;GA;;;IU)").expect("static SDDL");
-    match SecurityDescriptor::deserialize(&sddl) {
-        Ok(sd) => opts.security_descriptor(sd),
-        // Without it the daemon still runs; only a non-elevated UI is locked out.
-        Err(e) => {
-            eprintln!("could not build the pipe security descriptor ({e}); \
-                       a non-elevated UI will not be able to connect");
-            opts
-        }
-    }
+    let sddl = widestring::U16CString::from_str("D:(A;;GA;;;IU)").expect("no NUL in it");
+    let rights = SecurityDescriptor::deserialize(&sddl).expect("a constant that is known to parse");
+    ListenerOptions::new().name(name).security_descriptor(rights)
 }
 
 #[cfg(not(windows))]
-fn listener_options<'a>(name: interprocess::local_socket::Name<'a>) -> ListenerOptions<'a> {
+fn options(name: interprocess::local_socket::Name<'_>) -> ListenerOptions<'_> {
     ListenerOptions::new().name(name)
 }
 
 pub fn bind() -> std::io::Result<Listener> {
-    let name = fan_core::ipc_socket_name().to_ns_name::<GenericNamespaced>()?;
-    listener_options(name).create_sync()
+    options(fan_core::ipc_socket_name().to_ns_name::<GenericNamespaced>()?).create_sync()
 }
 
 pub fn serve(listener: Listener, shared: Arc<Shared>) {
-    for conn in listener.incoming() {
-        let Ok(conn) = conn else { continue };
+    for connection in listener.incoming() {
+        // An error here must not become a loop that burns a core.
+        let Ok(connection) = connection else {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        };
         let shared = Arc::clone(&shared);
-        std::thread::spawn(move || {
-            let _ = handle(conn, &shared); // a dropped connection is not an error
-        });
+        // A client that leaves is not an error.
+        std::thread::spawn(move || talk(connection, &shared));
     }
 }
 
-fn handle(conn: Stream, shared: &Shared) -> std::io::Result<()> {
-    let (recv, send) = conn.split();
-    let mut reader = BufReader::new(recv);
-    let mut writer = BufWriter::new(send);
+fn talk(connection: Stream, shared: &Shared) -> std::io::Result<()> {
+    let (receive, mut send) = connection.split();
+    let mut receive = BufReader::new(receive);
     let mut line = String::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if receive.read_line(&mut line)? == 0 {
             return Ok(());
         }
-        let response = respond(&line, shared);
-        writer.write_all(response.to_string().as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
+        let mut answer = respond(&line, shared);
+        answer.push('\n');
+        send.write_all(answer.as_bytes())?;
+        send.flush()?;
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-enum Request {
-    Ping,
-    Status,
-    Profile,
-    /// Apply an edited profile IN PLACE — the settings fingerprint picks the
-    /// change up next tick and instant-applies it. Engine state (averaging
-    /// windows, kick/probe clocks) is kept, so a knob tweak is not a
-    /// measurement reset.
-    UpdateProfile { profile: Box<Profile> },
-    /// Everything the SOURCES panel needs: each sensor/control with its live
-    /// reading, so rows can lead with the temp/rpm.
-    Inventory,
-    /// A range of recorded strip samples, addressed by ABSOLUTE sample index
-    /// (the same indices a scrolled viewport anchors on — they never rewind).
-    History { channel: usize, start: usize, count: usize },
-    /// Wipe the recorded history on every channel (the strip's CLEAR).
-    ClearHistory,
-    Preset { name: String },
-    Apply,
-    Pause,
-    /// `percent` null or missing turns the fixed speed off.
-    SetFixedSpeed {
-        #[serde(default)]
-        percent: Option<f64>,
-    },
-    SetFansStopped { enabled: bool },
-    ToggleFansStopped,
-    Shutdown,
-    /// Register/remove the start-with-Windows tasks. The daemon already runs
-    /// elevated, so the UI can ask for this without elevating itself.
-    SetAutostart { enabled: bool },
+fn text(answer: &impl Serialize) -> String {
+    serde_json::to_string(answer).expect("an answer serializes")
 }
 
-fn respond(line: &str, shared: &Shared) -> serde_json::Value {
+fn respond(line: &str, shared: &Shared) -> String {
     let request = match serde_json::from_str::<Request>(line) {
         Ok(r) => r,
-        Err(e) => return json!({ "ok": false, "error": format!("bad request: {e}") }),
+        Err(e) => {
+            return legacy::respond(line, shared)
+                .map_or_else(|| text(&Ack::failed(format!("bad request: {e}"))), |v| v.to_string())
+        }
     };
-    match request {
+    let ack = match request {
         Request::Ping => {
-            let view = shared.view.lock().unwrap();
-            json!({
-                "ok": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "simulated": view.simulated,
-                "backend": view.backend,
+            return shared.view(|v| {
+                let i = &v.inventory;
+                text(&json!({ "ok": true, "version": i.version, "simulated": i.simulated, "backend": i.backend }))
             })
         }
-        Request::Status => {
-            let view = shared.view.lock().unwrap();
-            let latest = shared.latest.lock().unwrap();
-            // Per-channel retention bounds, so a mirroring client can tell how
-            // far behind it is and fetch exactly the missing range.
-            let history: Vec<_> = shared
-                .history
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|h| json!({ "first": h.first_available(), "total": h.total() }))
-                .collect();
-            json!({
-                "ok": true,
-                "applying": view.applying,
-                "fixed_speed": view.fixed_speed,
-                "fans_stopped": view.fans_stopped,
-                "profile_name": view.profile.name,
-                "channels": *latest,
-                "history": history,
-            })
-        }
-        Request::History { channel, start, count } => {
-            let mut history = shared.history.lock().unwrap();
-            let Some(h) = history.get_mut(channel) else {
-                return json!({ "ok": false, "error": format!("no channel {channel}") });
-            };
-            let (start, samples) = h.read(start, count.min(HISTORY_CHUNK));
-            // Compact rows, not objects: a 24 h backfill is ~86k samples and
-            // the field names would triple the bytes on the pipe.
-            let rows: Vec<_> = samples
-                .iter()
-                .map(|s| {
-                    json!([
-                        s.wall,
-                        if s.avg.is_nan() { serde_json::Value::Null } else { json!(s.avg) },
-                        s.raw,
-                        s.out,
-                        s.cpu_ghz,
-                        s.gpu_ghz,
-                    ])
-                })
-                .collect();
-            json!({
-                "ok": true,
-                "start": start,
-                "first": h.first_available(),
-                "total": h.total(),
-                "samples": rows,
-            })
-        }
-        Request::ClearHistory => {
-            for h in shared.history.lock().unwrap().iter_mut() {
-                h.clear();
-            }
-            shared.telemetry.lock().unwrap().event("history cleared via IPC");
-            json!({ "ok": true })
+        Request::Status { after } => {
+            let mut status = serde_json::to_value(shared.status(after)).expect("a status serializes");
+            status["history"] = legacy::bounds(shared);
+            return status.to_string();
         }
         Request::Profile => {
-            let view = shared.view.lock().unwrap();
-            json!({ "ok": true, "read_only": shared.read_only, "profile": view.profile })
-        }
-        Request::UpdateProfile { profile } => {
-            if profile.channels.is_empty() {
-                return json!({ "ok": false, "error": "profile has no channels" });
-            }
-            let mut engine = shared.engine.lock().unwrap();
-            engine.apply_settings(&profile);
-            shared.publish(&engine);
-            let saved = save_if_allowed(shared, engine.profile());
-            json!({ "ok": true, "saved": saved })
+            return shared.view(|v| {
+                text(&ProfileReply {
+                    ok: true,
+                    read_only: shared.read_only,
+                    revision: v.status.profile_revision,
+                    profile: v.profile.clone(),
+                })
+            })
         }
         Request::Inventory => {
-            refresh_autostart_if_stale(&shared.autostart);
-            let autostart = shared.autostart.lock().unwrap().installed;
-            let view = shared.view.lock().unwrap();
-            json!({
-                "ok": true,
-                "backend": view.backend,
-                "simulated": view.simulated,
-                "config_path": shared.profile_path.to_string_lossy(),
-                "read_only": shared.read_only,
-                "autostart": autostart,
-                "sensors": view.sensors,
-                "controls": view.controls,
-            })
+            let mut inventory = shared.view(|v| v.inventory.clone());
+            inventory.autostart = shared.autostart();
+            return text(&inventory);
+        }
+        Request::Recent { from } => {
+            let waiting = shared.record.lock().unwrap().store().waiting();
+            let first = waiting.t.partition_point(|t| *t < from);
+            let some = |v: &f32| (!v.is_nan()).then_some(*v);
+            return text(&Recent {
+                ok: true,
+                columns: waiting.names().to_vec(),
+                times: waiting.t[first..].to_vec(),
+                values: waiting
+                    .names()
+                    .iter()
+                    .filter_map(|n| waiting.column(n))
+                    .map(|c| c[first..].iter().map(some).collect())
+                    .collect(),
+            });
+        }
+        Request::Journal { after } => {
+            let events = shared.record.lock().unwrap().journal().since(after);
+            return text(&JournalReply { ok: true, events });
+        }
+        Request::ClearHistory => {
+            shared.record.lock().unwrap().clear_history();
+            shared.old_history.lock().unwrap().iter_mut().for_each(|h| h.clear());
+            shared.event(Kind::User, "history cleared");
+            Ack::done()
+        }
+        Request::UpdateProfile { mut profile } => {
+            if profile.channels.is_empty() {
+                Ack::failed("the profile has no channels")
+            } else {
+                profile.sanitize();
+                let revision = shared.change_profile(|engine| engine.apply_settings(&profile));
+                Ack { revision: Some(revision), ..Ack::done() }
+            }
         }
         Request::Preset { name } => {
             let preset = match name.as_str() {
                 "quiet" => Profile::mac_book_like(),
                 "performance" => Profile::performance(),
-                other => return json!({ "ok": false, "error": format!("unknown preset: {other}") }),
+                other => return text(&Ack::failed(format!("unknown preset: {other}"))),
             };
-            let mut engine = shared.engine.lock().unwrap();
-            engine.profile_mut().adopt_tuning(&preset);
-            shared.publish(&engine);
-            // The changed settings fingerprint instant-applies on the next tick.
-            let saved = save_if_allowed(shared, engine.profile());
-            shared.telemetry.lock().unwrap().event(&format!("preset adopted via IPC: {}", preset.name));
-            json!({ "ok": true, "profile_name": engine.profile().name, "saved": saved })
+            let revision = shared.change_profile(|engine| engine.profile_mut().adopt_tuning(&preset));
+            Ack { revision: Some(revision), ..Ack::done() }
         }
         Request::Apply => {
-            let mut engine = shared.engine.lock().unwrap();
-            engine.apply();
-            shared.publish(&engine);
-            drop(engine);
-            shared.telemetry.lock().unwrap().event("apply via IPC");
-            json!({ "ok": true })
+            shared.change(|engine| engine.apply());
+            shared.event(Kind::User, "running: the curves drive the fans");
+            Ack::done()
         }
         Request::Pause => {
-            let mut engine = shared.engine.lock().unwrap();
-            engine.stop_applying();
-            shared.publish(&engine);
-            drop(engine);
-            shared.telemetry.lock().unwrap().event("paused via IPC (headers to BIOS)");
-            json!({ "ok": true })
+            shared.change(|engine| engine.stop_applying());
+            shared.event(Kind::User, "paused: the BIOS drives the fans");
+            Ack::done()
         }
-        Request::SetFixedSpeed { percent: None } => set_override(shared, OverrideChange::Fixed(None)),
-        Request::SetFixedSpeed { percent: Some(p) } => {
-            let p = p.round();
-            if !(1.0..=100.0).contains(&p) {
-                return json!({ "ok": false, "error": "percent must be 1 to 100, or null for off" });
+        Request::SetFixedSpeed { percent, until } => match (percent.map(f64::round), until) {
+            (Some(p), _) if !(1.0..=100.0).contains(&p) => Ack::failed("percent must be 1 to 100, or null for off"),
+            (_, FixedUntil::Seconds(s)) if !(s > 0.0 && s <= 86_400.0) => {
+                Ack::failed("seconds must be more than 0 and at most a day")
             }
-            set_override(shared, OverrideChange::Fixed(Some(p as u8)))
-        }
-        Request::SetFansStopped { enabled } => set_override(shared, OverrideChange::Stop(Some(enabled))),
-        Request::ToggleFansStopped => set_override(shared, OverrideChange::Stop(None)),
-        Request::SetAutostart { enabled } => {
-            #[cfg(windows)]
-            {
-                let r = if enabled {
-                    crate::autostart::install()
-                } else {
-                    crate::autostart::uninstall()
-                };
-                match r {
-                    Ok(()) => {
-                        shared.telemetry.lock().unwrap().event(&format!(
-                            "autostart {} via IPC",
-                            if enabled { "enabled" } else { "disabled" }
-                        ));
-                        // Re-check now, so this reply and the next inventory
-                        // both show the new state.
-                        let cache = AutostartCache::checked(crate::autostart::installed());
-                        let reply = json!({ "ok": true, "autostart": cache.installed });
-                        *shared.autostart.lock().unwrap() = cache;
-                        reply
-                    }
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = enabled;
-                json!({ "ok": false, "error": "autostart is Windows-only for now" })
+            (p, until) => change_override(shared, Change::Fixed(p.map(|p| p as u8), until)),
+        },
+        Request::SetFansStopped { enabled } => change_override(shared, Change::Stop(Some(enabled))),
+        Request::ToggleFansStopped => change_override(shared, Change::Stop(None)),
+        Request::Identify { control } => {
+            if shared.change(|engine| engine.identify(&control, 5.0)) {
+                Ack::done()
+            } else {
+                Ack::failed("no such fan")
             }
         }
+        Request::SetAutostart { enabled } => set_autostart(shared, enabled),
         Request::Shutdown => {
-            shared.telemetry.lock().unwrap().event("shutdown requested via IPC");
-            shared.stop.store(true, Ordering::SeqCst);
-            json!({ "ok": true, "stopping": true })
+            shared.stop("a client asked for it");
+            Ack::done()
         }
-    }
+    };
+    text(&ack)
 }
 
-#[derive(Clone, Copy)]
-enum OverrideChange {
-    /// `Some(percent)` sets the fixed speed, `None` turns it off.
-    Fixed(Option<u8>),
-    /// On (`Some(true)`), off (`Some(false)`), or flip (`None`).
+enum Change {
+    Fixed(Option<u8>, FixedUntil),
+    /// None flips it.
     Stop(Option<bool>),
 }
 
-/// Change an override. A stop flip is decided under the engine lock, so rapid
-/// toggles cannot act on a stale state. The reply carries the engine's ACTUAL
-/// state: one override replaces the other, and the stop guard can refuse a
-/// stop or a slow fixed speed.
-fn set_override(shared: &Shared, change: OverrideChange) -> serde_json::Value {
-    let mut engine = shared.engine.lock().unwrap();
-    let event = match change {
-        OverrideChange::Fixed(percent) => {
-            engine.set_fixed_speed(percent);
-            match percent {
-                Some(p) => format!("fixed speed {p}% via IPC"),
-                None => "fixed speed disabled via IPC".to_string(),
+/// Change an override. The answer carries the state that resulted: one
+/// override replaces the other, and the stop guard can refuse a stop or a
+/// slow fixed speed.
+fn change_override(shared: &Shared, change: Change) -> Ack {
+    let (what, trip, state) = shared.change(|engine| {
+        let what = match change {
+            Change::Fixed(percent, until) => {
+                engine.set_fixed_speed_until(percent, until);
+                match (percent, until) {
+                    (None, _) => "fixed speed off".to_string(),
+                    (Some(p), FixedUntil::Off) => format!("fixed speed {p}%"),
+                    (Some(p), FixedUntil::Cool) => format!("fixed speed {p}% until everything is cool"),
+                    (Some(p), FixedUntil::Seconds(s)) => format!("fixed speed {p}% for {}", journal::minutes(s)),
+                }
             }
-        }
-        OverrideChange::Stop(enabled) => {
-            let on = enabled.unwrap_or(!engine.fans_stopped());
-            engine.set_fans_stopped(on);
-            format!("fan stop {} via IPC", if on { "enabled" } else { "disabled" })
-        }
-    };
-    let (fixed_speed, fans_stopped) = (engine.fixed_speed(), engine.fans_stopped());
-    let trip = engine.take_guard_trip();
-    shared.publish(&engine);
-    drop(engine);
-    let mut telemetry = shared.telemetry.lock().unwrap();
-    telemetry.event(&event);
+            Change::Stop(on) => {
+                // Decided under the lock, so two quick clicks are two changes.
+                let on = on.unwrap_or(!engine.fans_stopped());
+                engine.set_fans_stopped(on);
+                if on { "fans stopped by hand".into() } else { "fan stop off".into() }
+            }
+        };
+        let state = Overrides {
+            fixed_speed: engine.fixed_speed(),
+            fixed_until: engine.fixed_until(),
+            fans_stopped: engine.fans_stopped(),
+        };
+        (what, engine.take_guard_trip(), state)
+    });
+    shared.event(Kind::User, what);
     if let Some(trip) = trip {
-        telemetry.event(&guard_message(&trip));
+        shared.event(Kind::Guard, guard_message(&trip));
     }
-    json!({ "ok": true, "fixed_speed": fixed_speed, "fans_stopped": fans_stopped })
+    Ack { overrides: Some(state), ..Ack::done() }
 }
 
-/// The behavior-log line for an override the stop guard ended or refused.
+/// The journal's words for an override that the stop guard ended or refused.
 pub fn guard_message(trip: &GuardTrip) -> String {
-    format!("{} ended: {} reached {:.1}°C (stop guard)", trip.what, trip.channel, trip.temp_c)
+    format!("{} ended: {} reached {:.1}° (stop guard)", trip.what, trip.channel, trip.temp_c)
 }
 
-fn save_if_allowed(shared: &Shared, profile: &Profile) -> bool {
-    if shared.read_only {
-        return false;
+#[cfg(windows)]
+fn set_autostart(shared: &Shared, enabled: bool) -> Ack {
+    let result = if enabled { crate::autostart::install() } else { crate::autostart::uninstall() };
+    if let Err(e) = result {
+        return Ack::failed(e.to_string());
     }
-    profile.save(&shared.profile_path).is_ok()
+    shared.event(Kind::User, format!("start with Windows {}", if enabled { "on" } else { "off" }));
+    // Look again now, so that this answer and the next inventory agree.
+    let now = crate::shared::AutostartCache::checked(crate::autostart::installed());
+    let ack = Ack { autostart: Some(now.installed), ..Ack::done() };
+    *shared.autostart.lock().unwrap() = now;
+    ack
 }
 
-/// Client side: send one request line, print the one response line (`--send`).
-pub fn send(request: &str) -> std::io::Result<String> {
-    let name = fan_core::ipc_socket_name().to_ns_name::<GenericNamespaced>()?;
-    let conn = Stream::connect(name)?;
-    let (recv, send_half) = conn.split();
-    let mut writer = BufWriter::new(send_half);
-    writer.write_all(request.as_bytes())?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
-    let mut reply = String::new();
-    BufReader::new(recv).read_line(&mut reply)?;
-    Ok(reply.trim_end().to_string())
+#[cfg(not(windows))]
+fn set_autostart(_: &Shared, _: bool) -> Ack {
+    Ack::failed("only Windows has this switch; on Linux, enable a systemd service")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::Backend;
+    use crate::record::Record;
+    use crate::shared::AutostartCache;
     use fan_core::history::HistorySample;
-    use fan_core::SimulatedBackend;
+    use fan_core::{FanEngine, SimulatedBackend};
+    use serde_json::Value;
 
-    fn test_shared() -> Shared {
-        let dir = std::env::temp_dir().join("FanCurvesIpcTest");
-        Shared::new(
-            FanEngine::new(Backend::Sim(Box::new(SimulatedBackend::new())), Profile::mac_book_like()),
-            TelemetryLog::new(dir.clone(), true, 0),
-            dir.join("profile.json"),
-            true,
-            // Fresh, so the inventory test never spawns schtasks.
-            AutostartCache::checked(false),
-        )
+    struct Daemon {
+        shared: Shared,
+        dir: std::path::PathBuf,
     }
 
-    #[test]
-    fn read_commands_do_not_wait_for_the_engine() {
-        let s = test_shared();
-        // A tick in progress holds the engine lock through the header writes.
-        let _tick = s.engine.lock().unwrap();
-        for cmd in ["ping", "status", "profile", "inventory"] {
-            let r = respond(&format!(r#"{{"cmd":"{cmd}"}}"#), &s);
-            assert_eq!(r["ok"], true, "{cmd}");
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
-        let r = respond(r#"{"cmd":"inventory"}"#, &s);
-        assert!(!r["sensors"].as_array().unwrap().is_empty());
     }
 
-    #[test]
-    fn commands_republish_the_view() {
-        let s = test_shared();
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &s)["applying"], false);
-        respond(r#"{"cmd":"apply"}"#, &s);
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &s)["applying"], true);
-        respond(r#"{"cmd":"preset","name":"performance"}"#, &s);
-        let name = respond(r#"{"cmd":"status"}"#, &s)["profile_name"].clone();
-        assert_eq!(respond(r#"{"cmd":"profile"}"#, &s)["profile"]["Name"], name);
-        assert_eq!(name, Profile::performance().name.as_str());
+    fn daemon(name: &str) -> Daemon {
+        let dir = std::env::temp_dir().join(format!("fan-curves-ipc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = Profile::mac_book_like();
+        p.channels[0].sensor_ids = vec!["sim/cpu".into()];
+        p.channels[0].control_ids = vec!["sim/fan/cpu".into()];
+        let engine = FanEngine::new(Backend::Sim(Box::new(SimulatedBackend::new())), p.clone());
+        // A fresh autostart state, so that no test asks Windows for it.
+        let autostart = AutostartCache::checked(false);
+        let shared = Shared::new(engine, Record::open(&dir), dir.join("profile.json"), false, autostart, p);
+        Daemon { shared, dir }
     }
 
-    fn sample(i: usize) -> HistorySample {
-        HistorySample {
-            wall: 1_700_000_000.0 + i as f64,
-            avg: 40.0 + (i % 10) as f64 / 10.0,
-            raw: Some(41.5),
-            out: if i.is_multiple_of(2) { 20.0 } else { 0.0 },
-            cpu_ghz: Some(4.875),
-            gpu_ghz: None,
+    impl Daemon {
+        fn ask(&self, request: &str) -> Value {
+            serde_json::from_str(&respond(request, &self.shared)).unwrap()
+        }
+
+        fn journal(&self) -> Vec<String> {
+            let record = self.shared.record.lock().unwrap();
+            record.journal().since(0).into_iter().map(|(_, e)| e.text).collect()
         }
     }
 
     #[test]
-    fn fixed_speed_status_and_pause_round_trip() {
-        let shared = test_shared();
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], json!(null));
-        assert_eq!(respond(r#"{"cmd":"set_fixed_speed","percent":100}"#, &shared)["fixed_speed"], 100);
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], 100);
-        assert_eq!(respond(r#"{"cmd":"set_fixed_speed","percent":44.6}"#, &shared)["fixed_speed"], 45);
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], 45);
-        assert_eq!(respond(r#"{"cmd":"pause"}"#, &shared)["ok"], true);
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], json!(null));
-    }
-
-    #[test]
-    fn fixed_speed_off_and_out_of_range() {
-        let shared = test_shared();
-        respond(r#"{"cmd":"set_fixed_speed","percent":60}"#, &shared);
-        assert_eq!(respond(r#"{"cmd":"set_fixed_speed","percent":null}"#, &shared)["fixed_speed"], json!(null));
-        respond(r#"{"cmd":"set_fixed_speed","percent":60}"#, &shared);
-        assert_eq!(respond(r#"{"cmd":"set_fixed_speed"}"#, &shared)["fixed_speed"], json!(null));
-        for bad in [r#"{"cmd":"set_fixed_speed","percent":0}"#, r#"{"cmd":"set_fixed_speed","percent":101}"#] {
-            assert_eq!(respond(bad, &shared)["ok"], false);
+    fn commands_that_read_do_not_wait_for_the_engine() {
+        let d = daemon("read");
+        // A tick in progress holds the engine while the chip works.
+        let _tick = d.shared.engine.lock().unwrap();
+        for cmd in ["ping", "status", "profile", "inventory", "recent", "journal"] {
+            assert_eq!(d.ask(&format!(r#"{{"cmd":"{cmd}"}}"#))["ok"], true, "{cmd}");
         }
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fixed_speed"], json!(null));
+        let i = d.ask(r#"{"cmd":"inventory"}"#);
+        assert_eq!(i["sensors"][0]["role"], "cpu_die");
+        assert_eq!(i["controls"][0]["tach_floor_rpm"], 293.0);
     }
 
     #[test]
-    fn fans_stopped_round_trip_reports_both_overrides() {
-        let shared = test_shared();
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fans_stopped"], false);
-        let r = respond(r#"{"cmd":"set_fixed_speed","percent":100}"#, &shared);
-        assert_eq!((r["fixed_speed"].clone(), r["fans_stopped"].clone()), (json!(100), json!(false)));
-        let r = respond(r#"{"cmd":"toggle_fans_stopped"}"#, &shared);
-        assert_eq!((r["fixed_speed"].clone(), r["fans_stopped"].clone()), (json!(null), json!(true)));
-        let status = respond(r#"{"cmd":"status"}"#, &shared);
-        assert_eq!((status["fixed_speed"].clone(), status["fans_stopped"].clone()), (json!(null), json!(true)));
-        assert_eq!(respond(r#"{"cmd":"set_fans_stopped","enabled":false}"#, &shared)["fans_stopped"], false);
-        respond(r#"{"cmd":"toggle_fans_stopped"}"#, &shared);
-        respond(r#"{"cmd":"pause"}"#, &shared);
-        assert_eq!(respond(r#"{"cmd":"status"}"#, &shared)["fans_stopped"], false);
+    fn commands_show_at_once_and_reach_the_journal() {
+        let d = daemon("show");
+        assert_eq!(d.ask(r#"{"cmd":"status"}"#)["applying"], false);
+        d.ask(r#"{"cmd":"apply"}"#);
+        let status = d.ask(r#"{"cmd":"status"}"#);
+        assert_eq!(status["applying"], true);
+        assert_eq!(status["journal"], 1);
+        assert_eq!(d.ask(r#"{"cmd":"journal","after":0}"#)["events"][0][1]["text"], "running: the curves drive the fans");
+        d.ask(r#"{"cmd":"pause"}"#);
+        assert_eq!(d.ask(r#"{"cmd":"status"}"#)["applying"], false);
     }
 
     #[test]
-    fn status_history_and_clear_round_trip() {
-        let s = test_shared();
-        {
-            let mut h = s.history.lock().unwrap();
-            h.resize_with(2, Default::default);
-            for i in 0..5000 {
-                h[0].push(sample(i));
-            }
-            // A gap: channel 0 sample 100 has no readings at all.
-            h[1].push(HistorySample {
-                wall: 1_700_000_000.0,
-                avg: f64::NAN,
-                raw: None,
-                out: 0.0,
-                cpu_ghz: None,
-                gpu_ghz: None,
-            });
+    fn an_edit_is_saved_once_it_has_settled_and_told_in_words() {
+        let d = daemon("edit");
+        let mut p: Profile = serde_json::from_value(d.ask(r#"{"cmd":"profile"}"#)["profile"].clone()).unwrap();
+        for seconds in [80.0, 75.0, 70.0] {
+            p.channels[0].averaging_seconds = seconds;
+            let request = text(&Request::UpdateProfile { profile: Box::new(p.clone()) });
+            assert_eq!(d.ask(&request)["ok"], true);
         }
+        assert_eq!(d.ask(r#"{"cmd":"status"}"#)["profile_revision"], 3);
+        d.shared.save_if_due(false);
+        assert!(!d.dir.join("profile.json").exists(), "the hand is still on the slider");
+        d.shared.save_if_due(true);
+        assert_eq!(Profile::load(&d.dir.join("profile.json")).profile.channels[0].averaging_seconds, 70.0);
+        assert_eq!(d.journal(), ["CPU cooler: averaging 90 s → 70 s"], "one line for the three steps");
+        d.ask(r#"{"cmd":"preset","name":"performance"}"#);
+        d.shared.save_if_due(true);
+        assert_eq!(d.journal()[1], "preset: Performance");
+        assert_eq!(d.ask(r#"{"cmd":"status"}"#)["profile_name"], "Performance");
+        assert_eq!(d.ask(r#"{"cmd":"preset","name":"loud"}"#)["ok"], false);
+    }
 
-        // status carries per-channel retention bounds.
-        let r = respond(r#"{"cmd":"status"}"#, &s);
-        assert_eq!(r["ok"], true);
-        assert_eq!(r["history"][0]["first"], 0);
-        assert_eq!(r["history"][0]["total"], 5000);
-        assert_eq!(r["history"][1]["total"], 1);
+    #[test]
+    fn overrides_replace_each_other_and_end_with_a_pause() {
+        let d = daemon("over");
+        let state = |v: Value| (v["fixed_speed"].clone(), v["fans_stopped"].clone());
+        let status = || d.ask(r#"{"cmd":"status"}"#);
+        assert_eq!(state(status()), (json!(null), json!(false)));
+        assert_eq!(state(d.ask(r#"{"cmd":"set_fixed_speed","percent":44.6}"#)), (json!(45), json!(false)));
+        assert_eq!(state(d.ask(r#"{"cmd":"set_fixed_speed","percent":100,"until":"cool"}"#)), (json!(100), json!(false)));
+        assert_eq!(status()["fixed_until"], "cool");
+        assert_eq!(state(d.ask(r#"{"cmd":"toggle_fans_stopped"}"#)), (json!(null), json!(true)));
+        assert_eq!(state(d.ask(r#"{"cmd":"toggle_fans_stopped"}"#)), (json!(null), json!(false)));
+        assert_eq!(state(d.ask(r#"{"cmd":"set_fans_stopped","enabled":true}"#)), (json!(null), json!(true)));
+        assert_eq!(state(d.ask(r#"{"cmd":"set_fixed_speed","percent":60}"#)), (json!(60), json!(false)));
+        assert_eq!(state(d.ask(r#"{"cmd":"set_fixed_speed"}"#)), (json!(null), json!(false)));
+        d.ask(r#"{"cmd":"set_fixed_speed","percent":60}"#);
+        d.ask(r#"{"cmd":"pause"}"#);
+        assert_eq!(state(status()), (json!(null), json!(false)));
+        for bad in [r#""percent":0"#, r#""percent":101"#, r#""percent":50,"until":{"seconds":0}"#] {
+            assert_eq!(d.ask(&format!(r#"{{"cmd":"set_fixed_speed",{bad}}}"#))["ok"], false, "{bad}");
+        }
+    }
 
-        // Ranged fetch from the spill, exact position, compact rows.
-        let r = respond(r#"{"cmd":"history","channel":0,"start":10,"count":50}"#, &s);
-        assert_eq!(r["ok"], true);
-        assert_eq!(r["start"], 10);
-        let rows = r["samples"].as_array().unwrap();
-        assert_eq!(rows.len(), 50);
-        assert_eq!(rows[0][0].as_f64().unwrap(), 1_700_000_010.0);
-        assert!((rows[0][1].as_f64().unwrap() - sample(10).avg).abs() < 0.051);
-        assert_eq!(rows[0][3].as_f64().unwrap(), 20.0);
-        assert_eq!(rows[0][4].as_f64().unwrap(), 4.875);
-        assert!(rows[0][5].is_null());
+    #[test]
+    fn a_client_can_wait_for_the_next_state() {
+        let d = daemon("wait");
+        let first = d.shared.status(None).tick;
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| d.shared.status(Some(first)).tick);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!waiting.is_finished());
+            d.shared.change(|e| e.apply());
+            assert!(waiting.join().unwrap() > first);
+        });
+    }
 
-        // An oversized request is capped at the chunk size, not refused.
-        let r = respond(r#"{"cmd":"history","channel":0,"start":0,"count":100000}"#, &s);
-        assert_eq!(r["samples"].as_array().unwrap().len(), HISTORY_CHUNK);
+    #[test]
+    fn the_last_minutes_come_over_the_socket() {
+        let d = daemon("recent");
+        for t in 0..5 {
+            let mut engine = d.shared.engine.lock().unwrap();
+            let statuses = engine.tick(f64::from(t));
+            d.shared.record.lock().unwrap().tick(1000.0 + f64::from(t), engine.backend(), &statuses);
+        }
+        let r = d.ask(r#"{"cmd":"recent","from":1002.0}"#);
+        assert_eq!(r["times"], json!([1002.0, 1003.0, 1004.0]));
+        let columns: Vec<String> = serde_json::from_value(r["columns"].clone()).unwrap();
+        for name in ["t|sim/cpu", "r|sim/fan/cpu", "ch|0|avg", "ch|1|why", "c|cpu"] {
+            assert!(columns.iter().any(|c| c == name), "{name}");
+        }
+        let at = columns.iter().position(|c| c == "ch|1|raw").unwrap();
+        assert_eq!(r["values"][at], json!([null, null, null]), "a channel without a sensor");
+    }
 
-        // Missing readings come back as JSON nulls.
-        let r = respond(r#"{"cmd":"history","channel":1,"start":0,"count":10}"#, &s);
-        let rows = r["samples"].as_array().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0][1].is_null());
-        assert!(rows[0][2].is_null());
-        assert!(rows[0][4].is_null() && rows[0][5].is_null());
+    #[test]
+    fn identify_knows_only_real_fans() {
+        let d = daemon("identify");
+        assert_eq!(d.ask(r#"{"cmd":"identify","control":"sim/fan/case2"}"#)["ok"], true);
+        assert_eq!(d.ask(r#"{"cmd":"identify","control":"nothing"}"#)["ok"], false);
+    }
 
-        // Unknown channel is an error, not a panic.
-        let r = respond(r#"{"cmd":"history","channel":9,"start":0,"count":1}"#, &s);
-        assert_eq!(r["ok"], false);
+    #[test]
+    fn the_window_of_version_0_4_still_gets_its_history() {
+        let d = daemon("legacy");
+        let status = |avg: f64| {
+            let mut s = d.shared.engine.lock().unwrap().tick(0.0).remove(0);
+            s.effective_temp = avg;
+            s
+        };
+        for i in 0..5 {
+            let avg = if i == 2 { f64::NAN } else { 40.0 };
+            legacy::record(&d.shared, 100.0 + f64::from(i), &[status(avg)], (Some(4.5), None));
+        }
+        assert_eq!(d.ask(r#"{"cmd":"status"}"#)["history"], json!([{ "first": 0, "total": 5 }]));
+        let r = d.ask(r#"{"cmd":"history","channel":0,"start":1,"count":2}"#);
+        assert_eq!((r["start"].clone(), r["samples"].as_array().unwrap().len()), (json!(1), 2));
+        assert_eq!(r["samples"][1][1], Value::Null);
+        assert_eq!(r["samples"][0][4], 4.5);
+        assert_eq!(d.ask(r#"{"cmd":"history","channel":9}"#)["ok"], false);
+        let _ = HistorySample { wall: 0.0, avg: 0.0, raw: None, out: 0.0, cpu_ghz: None, gpu_ghz: None };
+    }
 
-        // clear_history moves every channel's floor to its total.
-        let r = respond(r#"{"cmd":"clear_history"}"#, &s);
-        assert_eq!(r["ok"], true);
-        let r = respond(r#"{"cmd":"status"}"#, &s);
-        assert_eq!(r["history"][0]["first"], 5000);
-        assert_eq!(r["history"][0]["total"], 5000);
-        let r = respond(r#"{"cmd":"history","channel":0,"start":0,"count":10}"#, &s);
-        assert_eq!(r["start"], 5000);
-        assert!(r["samples"].as_array().unwrap().is_empty());
+    #[test]
+    fn nonsense_gets_an_answer_and_not_a_crash() {
+        let d = daemon("nonsense");
+        for line in ["", "{", "[]", r#"{"cmd":"explode"}"#, "\u{0}"] {
+            assert_eq!(d.ask(line)["ok"], false, "{line:?}");
+        }
     }
 }

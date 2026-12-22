@@ -1,16 +1,23 @@
-//! NVIDIA GPU monitoring and fan control through the documented NVML driver API.
-//! A fan is advertised as a control only when the driver reports its writable
-//! range. Actual writes can still fail; a failed write immediately restores
-//! automatic control and disables that fan for the rest of this session.
+//! NVIDIA GPU monitoring and fan control through NVML, the documented driver
+//! API. It runs in a process of its own (see [`crate::gpu`]), because a fault
+//! inside nvml.dll once took the whole daemon down.
+//!
+//! A fan is offered as a control only when the driver reports its writable
+//! range. Writes can still fail; then the fan goes back to the driver at once
+//! and gets another try a minute later.
 #![cfg(windows)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use fan_core::backend::{HardwareBackend, HwControl, HwSensor, SensorKind};
+use fan_core::backend::{SensorKind, SensorRole};
+use fan_core::proto::{ControlInfo, SensorInfo};
 use libloading::Library;
+
+use crate::gpu::FanState;
 
 type Device = *mut c_void;
 type Init = unsafe extern "C" fn() -> i32;
@@ -19,6 +26,7 @@ type Count = unsafe extern "C" fn(*mut u32) -> i32;
 type Handle = unsafe extern "C" fn(u32, *mut Device) -> i32;
 type Name = unsafe extern "C" fn(Device, *mut c_char, u32) -> i32;
 type Read = unsafe extern "C" fn(Device, *mut u32) -> i32;
+type ReadFan = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
 type Limits = unsafe extern "C" fn(Device, *mut u32, *mut u32) -> i32;
 type Write = unsafe extern "C" fn(Device, u32, u32) -> i32;
 type Reset = unsafe extern "C" fn(Device, u32) -> i32;
@@ -29,13 +37,22 @@ type GetFieldValues = unsafe extern "C" fn(Device, u32, *mut FieldValue) -> i32;
 type ClockInfo = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
 /// `NVML_CLOCK_GRAPHICS`.
 const CLOCK_GRAPHICS: u32 = 0;
+/// `NVML_FAN_POLICY_MANUAL`; 0 is the driver's own temperature policy.
+const POLICY_MANUAL: u32 = 1;
 
 #[repr(C)]
-struct FanSpeedInfo { version: u32, fan: u32, speed: u32 }
+struct FanSpeedInfo {
+    version: u32,
+    fan: u32,
+    speed: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-union FieldValueData { unsigned_int: u32, padding: u64 }
+union FieldValueData {
+    unsigned_int: u32,
+    padding: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -54,312 +71,364 @@ unsafe extern "system" {
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
 }
 
-fn nvml_path() -> io::Result<PathBuf> {
+/// The library in System32, by its full path: an elevated process must not
+/// search the current directory for a DLL.
+pub fn library_path() -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    let mut wide = [0u16; 32768];
+    let mut wide = [0u16; 1024];
     let len = unsafe { GetSystemDirectoryW(wide.as_mut_ptr(), wide.len() as u32) } as usize;
-    if len == 0 || len >= wide.len() { return Err(io::Error::last_os_error()); }
+    if len == 0 || len >= wide.len() {
+        return Err(io::Error::last_os_error());
+    }
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide[..len])).join("nvml.dll"))
 }
 
 struct Api {
     _library: Library,
     shutdown: Shutdown,
-    get_temperature: Temperature,
-    get_field_values: Option<GetFieldValues>,
-    get_fan_rpm: Option<FanRpm>,
-    get_clock: Option<ClockInfo>,
-    set_fan_speed: Option<Write>,
-    reset_fan_speed: Option<Reset>,
+    temperature: Temperature,
+    field_values: Option<GetFieldValues>,
+    fan_rpm: Option<FanRpm>,
+    fan_policy: Option<ReadFan>,
+    clock: Option<ClockInfo>,
+    set_fan: Option<Write>,
+    reset_fan: Option<Reset>,
 }
+
+#[derive(Clone, Copy)]
+enum TemperatureSource {
+    Sensor(u32),
+    Field(u32),
+}
+
+#[derive(Clone, Copy)]
+struct TemperatureSensor {
+    id: &'static str,
+    label: &'static str,
+    source: TemperatureSource,
+}
+
+// GPU (0) is the core, GPU_MAX (1) the hottest spot of the die. Both are
+// readings; thresholds are not sensors and stay out.
+const CORE: TemperatureSensor = TemperatureSensor { id: "0", label: "core", source: TemperatureSource::Sensor(0) };
+const TEMPERATURE_SENSORS: [TemperatureSensor; 3] = [
+    CORE,
+    TemperatureSensor { id: "1", label: "hot spot", source: TemperatureSource::Sensor(1) },
+    // NVML_FI_DEV_MEMORY_TEMP
+    TemperatureSensor { id: "memory", label: "memory", source: TemperatureSource::Field(82) },
+];
 
 struct Gpu {
     handle: Device,
-    fan_count: u32,
-    temperature_sensors: Vec<TemperatureSensor>,
+    name: String,
+    temperatures: Vec<TemperatureSensor>,
+    min_percent: u32,
+    fans: Vec<Fan>,
 }
 
-#[derive(Clone, Copy)]
-enum TemperatureSource { NvmlSensor(u32), FieldValue(u32) }
-
-#[derive(Clone, Copy)]
-struct TemperatureSensor { id: &'static str, label: &'static str, source: TemperatureSource }
-
-// NVML's documented nvmlTemperatureSensors_t currently defines GPU (0) and
-// GPU_MAX (1). GPU_MAX is the hottest current die reading, not a threshold.
-const TEMPERATURE_SENSORS: &[TemperatureSensor] = &[
-    TemperatureSensor { id: "0", label: "GPU Core", source: TemperatureSource::NvmlSensor(0) },
-    TemperatureSensor { id: "1", label: "GPU Hotspot", source: TemperatureSource::NvmlSensor(1) },
-    // NVML_FI_DEV_MEMORY_TEMP (82) is a current reading. Threshold fields are
-    // deliberately not treated as live temperatures.
-    TemperatureSensor { id: "memory", label: "GPU Memory", source: TemperatureSource::FieldValue(82) },
-];
-
-fn read_field_value(api: &Api, device: Device, field_id: u32) -> Option<f64> {
-    let get = api.get_field_values?;
-    let mut field = FieldValue {
-        field_id, scope_id: 0, timestamp: 0, latency_usec: 0,
-        value_type: 0, nvml_return: -1,
-        value: FieldValueData { padding: 0 },
-    };
-    let call_status = unsafe { get(device, 1, &mut field) };
-    if call_status != 0 || field.nvml_return != 0 || field.value_type != 1 { return None; }
-    Some(unsafe { field.value.unsigned_int } as f64)
+#[derive(Default)]
+struct Fan {
+    writable: bool,
+    /// What this program set; None = the driver's own policy.
+    manual: Option<u32>,
+    overwritten: u32,
+    /// After a failed write, or while the core cannot be read.
+    refused_until: Option<Instant>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum FanRequest { Automatic, Manual(u32) }
+const RETRY: Duration = Duration::from_secs(60);
 
-fn fan_request(percent: f64) -> Option<FanRequest> {
-    let speed = percent.is_finite().then(|| percent.round().clamp(0.0, 100.0) as u32)?;
-    Some(if speed == 0 { FanRequest::Automatic } else { FanRequest::Manual(speed) })
-}
-
-pub struct NvmlBackend {
+pub struct Nvml {
     api: Api,
     gpus: Vec<Gpu>,
-    sensors: Vec<HwSensor>,
-    controls: Vec<HwControl>,
-    values: HashMap<String, f64>,
-    active: HashSet<(usize, u32)>,
-    auto_reset_attempted: HashSet<(usize, u32)>,
-    automatic_requested: HashSet<(usize, u32)>,
-    failed: HashSet<(usize, u32)>,
-    /// The fastest GPU's graphics clock in GHz at the last update (history only).
-    clock_ghz: Option<f64>,
+    notes: Vec<String>,
 }
 
-// NVML device handles are opaque, used only by the daemon's single engine thread.
-unsafe impl Send for NvmlBackend {}
+#[derive(Default)]
+pub struct Reading {
+    pub values: HashMap<String, f64>,
+    /// The fastest GPU's graphics clock.
+    pub ghz: Option<f64>,
+    pub fans: HashMap<String, FanState>,
+    pub notes: Vec<String>,
+}
 
-impl NvmlBackend {
-    pub fn detect() -> io::Result<Self> {
-        // An elevated daemon must not search the current directory for a DLL.
-        let library = unsafe { Library::new(nvml_path()?) }.map_err(io::Error::other)?;
+fn control_id(gpu: usize, fan: usize) -> String {
+    format!("/nvidiagpu/{gpu}/control/{fan}")
+}
+
+fn parse_control(id: &str) -> Option<(usize, usize)> {
+    let (gpu, fan) = id.strip_prefix("/nvidiagpu/")?.split_once("/control/")?;
+    Some((gpu.parse().ok()?, fan.parse().ok()?))
+}
+
+impl Nvml {
+    /// Load the driver library and look at the cards. Changes nothing.
+    pub fn open() -> io::Result<Self> {
+        unsafe fn required<T: Copy>(lib: &Library, name: &[u8]) -> io::Result<T> {
+            unsafe { lib.get::<T>(name) }.map(|s| *s).map_err(io::Error::other)
+        }
+        unsafe fn optional<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
+            unsafe { lib.get::<T>(name) }.ok().map(|s| *s)
+        }
         unsafe {
-            fn required<T: Copy>(lib: &Library, name: &[u8]) -> io::Result<T> {
-                unsafe { lib.get::<T>(name) }.map(|s| *s).map_err(io::Error::other)
-            }
-            fn optional<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
-                unsafe { lib.get::<T>(name) }.ok().map(|s| *s)
-            }
+            let library = Library::new(library_path()?).map_err(io::Error::other)?;
             let init: Init = required(&library, b"nvmlInit_v2")?;
-            let shutdown: Shutdown = required(&library, b"nvmlShutdown")?;
             let count: Count = required(&library, b"nvmlDeviceGetCount_v2")?;
             let handle: Handle = required(&library, b"nvmlDeviceGetHandleByIndex_v2")?;
             let name: Name = required(&library, b"nvmlDeviceGetName")?;
-            let get_temperature: Temperature = required(&library, b"nvmlDeviceGetTemperature")?;
-            let get_field_values = optional(&library, b"nvmlDeviceGetFieldValues");
-            let get_fan_count: Read = required(&library, b"nvmlDeviceGetNumFans")?;
-            let get_fan_rpm: Option<FanRpm> = optional(&library, b"nvmlDeviceGetFanSpeedRPM");
-            let get_clock: Option<ClockInfo> = optional(&library, b"nvmlDeviceGetClockInfo");
+            let fan_count: Read = required(&library, b"nvmlDeviceGetNumFans")?;
             let limits: Option<Limits> = optional(&library, b"nvmlDeviceGetMinMaxFanSpeed");
-            let set_fan_speed: Option<Write> = optional(&library, b"nvmlDeviceSetFanSpeed_v2");
-            let reset_fan_speed: Option<Reset> = optional(&library, b"nvmlDeviceSetDefaultFanSpeed_v2");
-            if init() != 0 { return Err(io::Error::other("NVML initialization failed")); }
-            let mut device_count = 0;
-            if count(&mut device_count) != 0 {
-                shutdown();
-                return Err(io::Error::other("NVML GPU enumeration failed"));
+            let api = Api {
+                shutdown: required(&library, b"nvmlShutdown")?,
+                temperature: required(&library, b"nvmlDeviceGetTemperature")?,
+                field_values: optional(&library, b"nvmlDeviceGetFieldValues"),
+                fan_rpm: optional(&library, b"nvmlDeviceGetFanSpeedRPM"),
+                fan_policy: optional(&library, b"nvmlDeviceGetFanControlPolicy_v2"),
+                clock: optional(&library, b"nvmlDeviceGetClockInfo"),
+                set_fan: optional(&library, b"nvmlDeviceSetFanSpeed_v2"),
+                reset_fan: optional(&library, b"nvmlDeviceSetDefaultFanSpeed_v2"),
+                _library: library,
+            };
+            match init() {
+                0 => {}
+                code => return Err(io::Error::other(format!("NVML does not start (code {code})"))),
             }
-            let api = Api { _library: library, shutdown, get_temperature, get_field_values, get_fan_rpm, get_clock, set_fan_speed, reset_fan_speed };
-            let mut backend = Self { api, gpus: Vec::new(), sensors: Vec::new(), controls: Vec::new(), values: HashMap::new(), active: HashSet::new(), auto_reset_attempted: HashSet::new(), automatic_requested: HashSet::new(), failed: HashSet::new(), clock_ghz: None };
-            for index in 0..device_count {
-                let mut dev = std::ptr::null_mut();
-                if handle(index, &mut dev) != 0 || dev.is_null() { continue; }
-                let index = backend.gpus.len();
+            let mut me = Self { api, gpus: Vec::new(), notes: Vec::new() }; // Drop shuts NVML down
+            let mut devices = 0;
+            if count(&mut devices) != 0 {
+                return Err(io::Error::other("NVML cannot list the GPUs"));
+            }
+            for index in 0..devices {
+                let mut device = std::ptr::null_mut();
+                if handle(index, &mut device) != 0 || device.is_null() {
+                    continue;
+                }
                 let mut label = [0 as c_char; 96];
-                let gpu_name = if name(dev, label.as_mut_ptr(), label.len() as u32) == 0 {
+                let name = if name(device, label.as_mut_ptr(), label.len() as u32) == 0 {
                     CStr::from_ptr(label.as_ptr()).to_string_lossy().into_owned()
-                } else { format!("NVIDIA GPU {index}") };
-                let mut fan_count = 0;
-                let _ = get_fan_count(dev, &mut fan_count);
-                let (mut min_speed, mut max_speed) = (0, 0);
-                let writable = matches!(limits, Some(f) if f(dev, &mut min_speed, &mut max_speed) == 0)
-                    && min_speed <= max_speed && max_speed <= 100
-                    && backend.api.set_fan_speed.is_some() && backend.api.reset_fan_speed.is_some();
-                let temperature_sensors: Vec<_> = TEMPERATURE_SENSORS.iter().copied()
-                    .filter(|sensor| match sensor.source {
-                        // Always monitor the core: losing this reading must
-                        // trigger the automatic-control safety handback.
-                        TemperatureSource::NvmlSensor(0) => true,
-                        TemperatureSource::NvmlSensor(sensor_type) => {
-                            let mut current = 0;
-                            get_temperature(dev, sensor_type, &mut current) == 0
-                        }
-                        TemperatureSource::FieldValue(field_id) => read_field_value(&backend.api, dev, field_id).is_some(),
-                    })
+                } else {
+                    format!("NVIDIA GPU {index}")
+                };
+                let mut fans = 0;
+                let _ = fan_count(device, &mut fans);
+                let (mut min, mut max) = (0, 0);
+                let writable = matches!(limits, Some(f) if f(device, &mut min, &mut max) == 0)
+                    && min <= max
+                    && max <= 100
+                    && me.api.set_fan.is_some()
+                    && me.api.reset_fan.is_some();
+                // The core is always listed: losing it must be noticed.
+                let temperatures = TEMPERATURE_SENSORS
+                    .into_iter()
+                    .filter(|t| t.id == CORE.id || me.temperature(device, t.source).is_some())
                     .collect();
-                for sensor in &temperature_sensors {
-                    backend.sensors.push(HwSensor {
-                        id: format!("/nvidiagpu/{index}/temperature/{}", sensor.id),
-                        name: format!("{gpu_name} — {}", sensor.label),
-                        kind: SensorKind::Temp,
-                    });
-                }
-                for fan in 0..fan_count.min(16) {
-                    backend.sensors.push(HwSensor { id: format!("/nvidiagpu/{index}/fan/{fan}"), name: format!("{gpu_name} — GPU Fan #{}", fan + 1), kind: SensorKind::Rpm });
-                    if writable {
-                        backend.controls.push(HwControl { id: format!("/nvidiagpu/{index}/control/{fan}"), name: format!("{gpu_name} — GPU Fan #{}", fan + 1) });
-                    }
-                }
-                backend.gpus.push(Gpu { handle: dev, fan_count: fan_count.min(16), temperature_sensors });
+                me.gpus.push(Gpu {
+                    handle: device,
+                    name,
+                    temperatures,
+                    min_percent: min,
+                    fans: (0..fans.min(16)).map(|_| Fan { writable, ..Default::default() }).collect(),
+                });
             }
-            if backend.gpus.is_empty() { return Err(io::Error::other("NVML found no NVIDIA GPU")); }
-            Ok(backend)
+            if me.gpus.is_empty() {
+                return Err(io::Error::other("NVML found no NVIDIA GPU"));
+            }
+            Ok(me)
         }
     }
 
-    fn parse_control(id: &str) -> Option<(usize, u32)> {
-        let parts: Vec<_> = id.split('/').collect();
-        if parts.len() != 5 || parts[1] != "nvidiagpu" || parts[3] != "control" { return None; }
-        Some((parts[2].parse().ok()?, parts[4].parse().ok()?))
+    pub fn name(&self) -> String {
+        self.gpus.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" + ")
     }
 
-    pub fn has_control(&self, id: &str) -> bool {
-        self.controls.iter().any(|c| c.id == id)
+    pub fn sensors(&self) -> Vec<SensorInfo> {
+        let mut out = Vec::new();
+        for (i, gpu) in self.gpus.iter().enumerate() {
+            let info = |id: String, name: String, kind, role| SensorInfo { id, name, kind, role, value: None };
+            out.extend(gpu.temperatures.iter().map(|t| {
+                let role = if t.id == CORE.id { SensorRole::GpuDie } else { SensorRole::Other };
+                info(format!("/nvidiagpu/{i}/temperature/{}", t.id), format!("{} {}", gpu.name, t.label), SensorKind::Temp, role)
+            }));
+            out.extend((0..gpu.fans.len()).map(|f| {
+                info(format!("/nvidiagpu/{i}/fan/{f}"), format!("{} fan {}", gpu.name, f + 1), SensorKind::Rpm, SensorRole::Other)
+            }));
+        }
+        out
     }
 
-    pub fn is_manual(&self, id: &str) -> bool {
-        Self::parse_control(id).is_some_and(|key| self.active.contains(&key))
+    pub fn controls(&self) -> Vec<ControlInfo> {
+        let mut out = Vec::new();
+        for (i, gpu) in self.gpus.iter().enumerate() {
+            for (f, _) in gpu.fans.iter().enumerate().filter(|(_, f)| f.writable) {
+                out.push(ControlInfo {
+                    id: control_id(i, f),
+                    name: format!("GPU Fan #{}", f + 1),
+                    rpm: None,
+                    min_percent: (gpu.min_percent > 0).then_some(gpu.min_percent.into()),
+                    tach_floor_rpm: None,
+                    zero_is_automatic: true,
+                    truth: None,
+                });
+            }
+        }
+        out
     }
 
-    fn restore_automatic(&mut self, index: usize, fan: u32) {
-        let key = (index, fan);
-        if !self.active.contains(&key) && self.auto_reset_attempted.contains(&key) { return; }
-        let Some(gpu) = self.gpus.get(index) else { return; };
-        let result = unsafe { (self.api.reset_fan_speed.unwrap())(gpu.handle, fan) };
-        if result == 0 {
-            self.active.remove(&key);
-            self.auto_reset_attempted.insert(key);
+    fn temperature(&self, device: Device, source: TemperatureSource) -> Option<f64> {
+        match source {
+            TemperatureSource::Sensor(kind) => {
+                let mut value = 0;
+                (unsafe { (self.api.temperature)(device, kind, &mut value) } == 0).then_some(value.into())
+            }
+            TemperatureSource::Field(field_id) => {
+                let get = self.api.field_values?;
+                let mut field = FieldValue {
+                    field_id,
+                    scope_id: 0,
+                    timestamp: 0,
+                    latency_usec: 0,
+                    value_type: 0,
+                    nvml_return: -1,
+                    value: FieldValueData { padding: 0 },
+                };
+                let status = unsafe { get(device, 1, &mut field) };
+                const UNSIGNED_INT: i32 = 1;
+                let valid = status == 0 && field.nvml_return == 0 && field.value_type == UNSIGNED_INT;
+                valid.then(|| unsafe { field.value.unsigned_int }.into())
+            }
+        }
+    }
+
+    /// Whether the driver says that a fan has a fixed speed; None when it
+    /// does not tell.
+    fn is_manual(&self, device: Device, fan: usize) -> Option<bool> {
+        let mut policy = 0;
+        let status = unsafe { (self.api.fan_policy?)(device, fan as u32, &mut policy) };
+        (status == 0).then_some(policy == POLICY_MANUAL)
+    }
+
+    fn reset(&mut self, gpu: usize, fan: usize) {
+        let Some(reset) = self.api.reset_fan else { return };
+        let code = unsafe { reset(self.gpus[gpu].handle, fan as u32) };
+        if code == 0 {
+            self.gpus[gpu].fans[fan].manual = None;
         } else {
-            eprintln!("GPU fan {index}/{fan} automatic-control restore failed: NVML code {result}");
+            self.notes.push(format!("GPU fan {}: the driver does not take it back (NVML code {code})", fan + 1));
         }
     }
-}
 
-impl HardwareBackend for NvmlBackend {
-    fn description(&self) -> &str { "NVIDIA NVML" }
-    fn is_simulated(&self) -> bool { false }
-    fn sensors(&self) -> &[HwSensor] { &self.sensors }
-    fn controls(&self) -> &[HwControl] { &self.controls }
-    fn update(&mut self) {
-        self.values.clear();
-        self.clock_ghz = None;
-        let mut missing = Vec::new();
-        for (index, gpu) in self.gpus.iter().enumerate() {
-            let mut value = 0;
-            unsafe {
-                for sensor in &gpu.temperature_sensors {
-                    let current = match sensor.source {
-                        TemperatureSource::NvmlSensor(sensor_type) => {
-                            if (self.api.get_temperature)(gpu.handle, sensor_type, &mut value) == 0 { Some(value as f64) } else { None }
-                        }
-                        TemperatureSource::FieldValue(field_id) => read_field_value(&self.api, gpu.handle, field_id),
-                    };
-                    if let Some(current) = current {
-                        self.values.insert(format!("/nvidiagpu/{index}/temperature/{}", sensor.id), current);
-                    } else if matches!(sensor.source, TemperatureSource::NvmlSensor(0)) {
-                        // Core temperature drives the existing GPU safety behavior.
-                        missing.extend(self.active.iter().filter(|(i, _)| *i == index).copied());
-                    }
-                }
-                // A failed read only leaves a gap in the history line.
-                if let Some(get_clock) = self.api.get_clock {
-                    let mut mhz = 0;
-                    if get_clock(gpu.handle, CLOCK_GRAPHICS, &mut mhz) == 0 && mhz > 0 && mhz < 20_000 {
-                        self.clock_ghz = Some(self.clock_ghz.unwrap_or(0.0).max(mhz as f64 / 1000.0));
-                    }
-                }
-                for fan in 0..gpu.fan_count {
-                    if let Some(get_rpm) = self.api.get_fan_rpm {
-                        let mut info = FanSpeedInfo { version: std::mem::size_of::<FanSpeedInfo>() as u32 | (1 << 24), fan, speed: 0 };
-                        if get_rpm(gpu.handle, &mut info) == 0 {
-                            self.values.insert(format!("/nvidiagpu/{index}/fan/{fan}"), info.speed as f64);
-                        }
-                    }
+    /// Give every fan to the driver, also those that an earlier process left
+    /// at a fixed speed.
+    pub fn reset_all(&mut self) {
+        for gpu in 0..self.gpus.len() {
+            for fan in 0..self.gpus[gpu].fans.len() {
+                if self.gpus[gpu].fans[fan].writable {
+                    self.reset(gpu, fan);
                 }
             }
         }
-        for (gpu, fan) in missing {
-            eprintln!("GPU {gpu} temperature unavailable; restoring fan {fan} to automatic control");
-            self.failed.insert((gpu, fan));
-            self.release_control(&format!("/nvidiagpu/{gpu}/control/{fan}"));
-        }
     }
-    fn read_value(&self, sensor_id: &str) -> Option<f64> { self.values.get(sensor_id).copied() }
-    fn set_control(&mut self, control_id: &str, percent: f64) {
-        let Some((index, fan)) = Self::parse_control(control_id) else { return; };
-        if !self.has_control(control_id) { return; }
-        let Some(request) = fan_request(percent) else {
-            self.failed.insert((index, fan));
-            self.release_control(control_id);
-            return;
-        };
-        if request == FanRequest::Automatic {
-            // Manual 0% is accepted by some drivers but this card continues at
-            // its 30% hardware minimum. The driver owns zero-RPM idle policy.
-            // Reset at least once even when this process has not written yet:
-            // a previous daemon can have left the GPU in manual mode.
-            self.automatic_requested.insert((index, fan));
-            self.restore_automatic(index, fan);
+
+    /// A fixed speed, or None for the driver's own policy. Manual 0 % is not
+    /// used: some cards take it and keep turning at their minimum, while the
+    /// driver's policy does stop the fans.
+    pub fn set(&mut self, id: &str, percent: Option<u32>) {
+        let Some((gpu, fan)) = parse_control(id) else { return };
+        if self.gpus.get(gpu).and_then(|g| g.fans.get(fan)).is_none_or(|f| !f.writable) {
             return;
         }
-        self.automatic_requested.remove(&(index, fan));
-        if self.failed.contains(&(index, fan)) { return; }
-        let Some(gpu) = self.gpus.get(index) else { return; };
-        let FanRequest::Manual(speed) = request else { unreachable!() };
-        let result = unsafe { (self.api.set_fan_speed.unwrap())(gpu.handle, fan, speed) };
-        if result == 0 { self.active.insert((index, fan)); }
-        else {
-            eprintln!("GPU fan control {control_id} failed with NVML code {result}; restoring automatic control");
-            self.failed.insert((index, fan));
-            // The driver may have changed mode before returning an error.
-            // Try the documented default-policy handback even if this was the
-            // first write and the fan is absent from `active`.
-            self.active.insert((index, fan));
-            self.release_control(control_id);
+        let Some(percent) = percent else { return self.reset(gpu, fan) };
+        let now = Instant::now();
+        if self.gpus[gpu].fans[fan].refused_until.is_some_and(|t| now < t) {
+            return;
+        }
+        let Some(set) = self.api.set_fan else { return };
+        let code = unsafe { set(self.gpus[gpu].handle, fan as u32, percent.min(100)) };
+        if code == 0 {
+            self.gpus[gpu].fans[fan].manual = Some(percent);
+            self.gpus[gpu].fans[fan].refused_until = None;
+        } else {
+            self.notes.push(format!("GPU fan {}: the driver refuses {percent}% (NVML code {code}); it has the fan for a minute", fan + 1));
+            self.gpus[gpu].fans[fan].refused_until = Some(now + RETRY);
+            // The driver may have changed the mode before it failed.
+            self.reset(gpu, fan);
         }
     }
-    fn control_write_succeeded(&self, control_id: &str) -> bool {
-        Self::parse_control(control_id).is_some_and(|key| self.active.contains(&key) && !self.failed.contains(&key) && !self.automatic_requested.contains(&key))
+
+    pub fn read(&mut self) -> Reading {
+        let mut out = Reading::default();
+        for i in 0..self.gpus.len() {
+            let device = self.gpus[i].handle;
+            for t in self.gpus[i].temperatures.clone() {
+                if let Some(v) = self.temperature(device, t.source) {
+                    out.values.insert(format!("/nvidiagpu/{i}/temperature/{}", t.id), v);
+                }
+            }
+            if let Some(clock) = self.api.clock {
+                let mut mhz = 0;
+                if unsafe { clock(device, CLOCK_GRAPHICS, &mut mhz) } == 0 && (1..20_000).contains(&mhz) {
+                    out.ghz = Some(out.ghz.unwrap_or(0.0).max(f64::from(mhz) / 1000.0));
+                }
+            }
+            let blind = !out.values.contains_key(&format!("/nvidiagpu/{i}/temperature/{}", CORE.id));
+            for f in 0..self.gpus[i].fans.len() {
+                if let Some(rpm) = self.api.fan_rpm {
+                    const VERSION: u32 = std::mem::size_of::<FanSpeedInfo>() as u32 | (1 << 24);
+                    let mut info = FanSpeedInfo { version: VERSION, fan: f as u32, speed: 0 };
+                    if unsafe { rpm(device, &mut info) } == 0 {
+                        out.values.insert(format!("/nvidiagpu/{i}/fan/{f}"), info.speed.into());
+                    }
+                }
+                if !self.gpus[i].fans[f].writable {
+                    continue;
+                }
+                let policy = self.is_manual(device, f);
+                let ours = self.gpus[i].fans[f].manual.is_some();
+                if ours && blind {
+                    self.notes.push(format!("GPU fan {}: the GPU's temperature cannot be read; the driver has the fan", f + 1));
+                    self.gpus[i].fans[f].refused_until = Some(Instant::now() + Duration::from_secs(5));
+                    self.reset(i, f);
+                } else if ours && policy == Some(false) {
+                    // A driver reset takes the fan back without a word.
+                    let fan = &mut self.gpus[i].fans[f];
+                    fan.manual = None;
+                    fan.overwritten += 1;
+                }
+                let fan = &self.gpus[i].fans[f];
+                out.fans.insert(
+                    control_id(i, f),
+                    FanState { manual: fan.manual.is_some(), percent: fan.manual, driver_says_manual: policy, overwritten: fan.overwritten },
+                );
+            }
+        }
+        out.notes = std::mem::take(&mut self.notes);
+        out
     }
-    fn release_control(&mut self, control_id: &str) {
-        let Some((index, fan)) = Self::parse_control(control_id) else { return; };
-        if self.active.contains(&(index, fan)) { self.restore_automatic(index, fan); }
-    }
-    fn read_control_rpm(&self, control_id: &str) -> Option<f64> {
-        let (gpu, fan) = Self::parse_control(control_id)?;
-        self.values.get(&format!("/nvidiagpu/{gpu}/fan/{fan}")).copied()
-    }
-    fn gpu_clock_ghz(&self) -> Option<f64> { self.clock_ghz }
 }
 
-impl Drop for NvmlBackend {
+impl Drop for Nvml {
     fn drop(&mut self) {
-        let mut pending = self.active.clone();
-        pending.extend(self.automatic_requested.iter().filter(|key| !self.auto_reset_attempted.contains(key)).copied());
-        for (gpu, fan) in pending { self.restore_automatic(gpu, fan); }
-        unsafe { (self.api.shutdown)(); }
+        for gpu in 0..self.gpus.len() {
+            for fan in 0..self.gpus[gpu].fans.len() {
+                if self.gpus[gpu].fans[fan].manual.is_some() {
+                    self.reset(gpu, fan);
+                }
+            }
+        }
+        unsafe { (self.api.shutdown)() };
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fan_request, FanRequest, NvmlBackend};
+    use super::parse_control;
+
     #[test]
     fn control_ids_are_strict() {
-        assert_eq!(NvmlBackend::parse_control("/nvidiagpu/2/control/1"), Some((2, 1)));
-        assert_eq!(NvmlBackend::parse_control("/nvidiagpu/2/temperature/1"), None);
-        assert_eq!(NvmlBackend::parse_control("/nvidiagpu/2/control/no"), None);
-    }
-    #[test]
-    fn zero_uses_driver_automatic_and_positive_requests_stay_manual() {
-        assert_eq!(fan_request(0.0), Some(FanRequest::Automatic));
-        assert_eq!(fan_request(27.0), Some(FanRequest::Manual(27)));
-        assert_eq!(fan_request(30.0), Some(FanRequest::Manual(30)));
-        assert_eq!(fan_request(-8.0), Some(FanRequest::Automatic));
-        assert_eq!(fan_request(150.0), Some(FanRequest::Manual(100)));
-        assert_eq!(fan_request(f64::NAN), None);
+        assert_eq!(parse_control("/nvidiagpu/2/control/1"), Some((2, 1)));
+        assert_eq!(parse_control("/nvidiagpu/2/temperature/1"), None);
+        assert_eq!(parse_control("/nvidiagpu/2/control/no"), None);
+        assert_eq!(parse_control("/lpc/nct6686d/0/control/1"), None);
     }
 }

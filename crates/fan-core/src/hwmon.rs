@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::backend::{HardwareBackend, HwControl, HwSensor, SensorKind};
+use crate::backend::{ControlTruth, HardwareBackend, HwControl, HwSensor, SensorKind, SensorRole};
 
 pub struct HwmonBackend {
     description: String,
@@ -30,6 +30,16 @@ pub struct HwmonBackend {
     saved_enable: HashMap<String, String>, // original pwmX_enable, restored on release
     values: HashMap<String, f64>,         // refreshed each update()
     cpu_ghz: Option<f64>,
+}
+
+/// The labels of the kernel's own CPU and GPU drivers are the only names that
+/// say for certain what a sensor measures.
+fn role(chip: &str, label: &str) -> SensorRole {
+    match (chip, label) {
+        ("k10temp", "Tctl") | ("coretemp", "Package id 0") => SensorRole::CpuDie,
+        ("amdgpu", "edge") | ("nouveau", _) => SensorRole::GpuDie,
+        _ => SensorRole::Other,
+    }
 }
 
 /// Mean of every core's `cpufreq/scaling_cur_freq` (kHz), in GHz.
@@ -72,11 +82,8 @@ impl HwmonBackend {
                         .unwrap_or_else(|| format!("temp{i}"));
                     let id = format!("{hwmon}:temp{i}");
                     temp_paths.insert(id.clone(), input);
-                    sensors.push(HwSensor {
-                        id,
-                        name: format!("{chip} {label}"),
-                        kind: SensorKind::Temp,
-                    });
+                    let role = role(&chip, &label);
+                    sensors.push(HwSensor::new(id, format!("{chip} {label}"), SensorKind::Temp).with_role(role));
                 }
 
                 let pwm = dir.join(format!("pwm{i}"));
@@ -91,7 +98,7 @@ impl HwmonBackend {
                     if fan.exists() {
                         fan_paths.insert(id.clone(), fan);
                     }
-                    controls.push(HwControl { id, name: format!("{chip} pwm{i}") });
+                    controls.push(HwControl::new(id, format!("{chip} pwm{i}")));
                 }
 
                 // Tach without a pwm (readable fan): expose as an rpm sensor.
@@ -99,11 +106,7 @@ impl HwmonBackend {
                 if fan_only.exists() && !has_pwm {
                     let id = format!("{hwmon}:fan{i}");
                     temp_paths.insert(id.clone(), fan_only); // read path table reused
-                    sensors.push(HwSensor {
-                        id,
-                        name: format!("{chip} fan{i}"),
-                        kind: SensorKind::Rpm,
-                    });
+                    sensors.push(HwSensor::new(id, format!("{chip} fan{i}"), SensorKind::Rpm));
                 }
             }
         }
@@ -195,6 +198,12 @@ impl HardwareBackend for HwmonBackend {
 
     fn read_control_rpm(&self, control_id: &str) -> Option<f64> {
         self.values.get(&format!("{control_id}#rpm")).copied()
+    }
+
+    fn control_truth(&self, control_id: &str) -> Option<ControlTruth> {
+        let duty = read_trim(self.pwm_paths.get(control_id)?)?.parse::<f64>().ok()? / 2.55;
+        let ours = self.saved_enable.contains_key(control_id);
+        Some(ControlTruth { ours, command: ours.then_some(duty), driven: Some(duty), overwritten: 0 })
     }
 
     fn cpu_clock_ghz(&self) -> Option<f64> {

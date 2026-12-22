@@ -326,7 +326,7 @@ fn why_text(s: &fan_core::ChannelStatus, snap: &Snapshot) -> String {
             s.output_percent
         ),
         R::FansStopped => "fans stopped override · ends at the temperature limit".into(),
-        R::None => String::new(),
+        R::HeatGuard | R::StartHelp | R::CalmStop | R::None => fan_core::journal::why(s).unwrap_or_default(),
     }
 }
 
