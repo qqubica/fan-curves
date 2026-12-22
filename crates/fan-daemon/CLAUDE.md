@@ -84,11 +84,13 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   the history and the previews have something to show.
 - `import.rs` turns the CSV logs of version 0.4 into history on the first start
   and leaves the files alone.
-- **CPU clock** (`cpuclock.rs`): PDH `Processor Frequency × % Processor
+- **CPU clock** (`cpuclock.rs`): `Processor Frequency × % Processor
   Performance` of `Processor Information(_Total)`, the numbers of Task Manager's
-  "Speed". The counters are added by their English names
-  (`PdhAddEnglishCounterW`; this PC runs pl-PL) and read with
-  `PDH_FMT_NOCAP100` (the percentage goes above 100 under boost).
+  "Speed". The percentage goes above 100 under boost, so never cap it. The
+  counters are read with the version 2 functions of advapi32, by GUID and number,
+  so the display language does not matter (this PC runs pl-PL). **Not through
+  PDH**: it loads the names of all counters of the PC first, and that was 7.6 MB
+  in this resident process.
   `Win32_Processor.CurrentClockSpeed` reads a constant 4300 MHz here. Clocks are
   history only: no channel can be driven by one.
 
