@@ -13,6 +13,8 @@ Hardware facts and observations of the PC that this program was built for. The r
   now they watch the CPU's own temperature. The BIOS does see the CPU: in a pause with the CPU at 90° (2026-12-22) it ran the cooler at
   1,540 rpm, where the curve of the profile asked for 40 %, 705 rpm. A minute later a new load had the CPU at 95 to 96° while the average
   of the board sensor was still 41°: the cooler stayed at 7 % for 25 s of that and reached 40 % after 1 min 38 s.
+- **Kuba does not want the heat guard** (2026-12-22: even 100 % fan speed would not cool this CPU much, and quietness matters more).
+  95 to 96° under full load is known and accepted. Do not turn it on and do not suggest it again.
 - The slot that other tools call "PCH" (`temperature/3`) equals Tctl: it is the CPU, read by the board. The names come from another
   maker's board. The chip has a table of what each slot measures, and the daemon reads it since version 1.0.
 - **System Fan #1 (`control/2`) is well.** At 20 % it turns at 285 to 306 rpm, and the board reads 0 below 293. It read 0 for 16.8 hours
