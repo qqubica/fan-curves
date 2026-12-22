@@ -425,7 +425,7 @@ mod tests {
                 drop(whatif::replay(&record, &cooling, ch, &profile))
             });
             time(&format!("channel {channel}: a calmer version (whatif::calmer)"), &mut || {
-                drop(whatif::calmer(&record, &cooling, ch, &profile))
+                std::hint::black_box(whatif::calmer(&record, &cooling, ch, &profile));
             });
             println!("channel {channel}: {} ticks, cooling {cooling:?}", s.len());
         }
