@@ -87,14 +87,18 @@ impl Cooling {
         self.passive + self.full * f64::from(air)
     }
 
-    /// Measure from the record. `others`: the air that the fans of the other
-    /// channels moved at the same moments.
-    pub fn fit(rec: &Recorded, others: &[&[f32]]) -> Self {
+    /// Measure from the record of a channel that is the only one.
+    pub fn fit(rec: &Recorded) -> Self {
         let mut airs = Airs::new();
         let own: Vec<f32> = rec.share.iter().map(|s| airs.of(*s)).collect();
-        let air: Vec<&[f32]> = std::iter::once(&own[..]).chain(others.iter().copied()).collect();
+        Self::fit_among(rec, &[&own])
+    }
+
+    /// The same among others. `air`: what the fans of each channel moved at the
+    /// same moments, first the one that is measured.
+    pub(crate) fn fit_among(rec: &Recorded, air: &[&[f32]]) -> Self {
         let changes = moments(rec, &air[..1], |step| step.abs() >= STEP).count();
-        let moments = moments(rec, &air, |_| true);
+        let moments = moments(rec, air, |_| true);
         let alone = |steps: &&[f64]| steps[0].abs() >= STEP && steps[1..].iter().all(|s| s.abs() < STEP);
         let up = moments.steps().filter(alone).filter(|steps| steps[0] > 0.0).count();
         let down = moments.steps().filter(alone).count() - up;
@@ -108,7 +112,7 @@ impl Cooling {
             return Self::default();
         }
         let work = regress(&moments);
-        let passive = passive_rate(rec, &air, &work).unwrap_or(Self::default().passive);
+        let passive = passive_rate(rec, air, &work).unwrap_or(Self::default().passive);
         Self { passive: passive.clamp(3e-4, 1e-2), full: work[0].clamp(0.0, 0.15), measured: true }
     }
 }

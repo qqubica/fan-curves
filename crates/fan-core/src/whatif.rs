@@ -15,6 +15,9 @@
 //! the load. What it needs is g, and `cooling` measures that from the record
 //! itself.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use crate::controller::ChannelController;
 use crate::cooling::{Airs, Cooling, AMBIENT_C};
 use crate::curve::{CurvePoint, FanCurve};
@@ -86,15 +89,11 @@ impl Recorded {
         let own = blowing.channels.get(channel)?.as_ref()?;
         let hands_off = hands_off(&s.t, &s.duty(channel)?, &own.share);
         let rec = Self { t: s.t.clone(), temp, share: own.share.clone(), hands_off, fans: own.fans.clone() };
-        let others: Vec<&[f32]> = profile
-            .channels
-            .iter()
-            .zip(&blowing.channels)
-            .enumerate()
-            .filter(|(i, (other, _))| *i != channel && !other.control_ids.is_empty())
-            .filter_map(|(_, (_, blows))| Some(&blows.as_ref()?.air[..]))
-            .collect();
-        let cooling = Cooling::fit(&rec, &others);
+        let others = profile.channels.iter().zip(&blowing.channels).enumerate();
+        let others = others.filter(|(i, (other, _))| *i != channel && !other.control_ids.is_empty());
+        let mut air = vec![&own.air[..]];
+        air.extend(others.filter_map(|(_, (_, blows))| Some(&blows.as_ref()?.air[..])));
+        let cooling = Cooling::fit_among(&rec, &air);
         Some((rec, cooling))
     }
 }
@@ -317,7 +316,7 @@ fn outcome(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profile)
 fn run(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profile, mut tell: impl FnMut([f32; 3])) -> Stats {
     let n = rec.t.len();
     let mut stats = Stats::default();
-    let mut averages: Vec<f32> = Vec::with_capacity(n);
+    let mut averages = Highest::of(n);
     let mut airs = Airs::new();
     // The duty stays the same for minutes, and so does its speed.
     let (mut duty, mut speed_there) = (0.0, 0.0);
@@ -391,13 +390,52 @@ fn run(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profile, mut
     stats.hours = seconds / 3600.0;
     stats.silent = if seconds > 0.0 { silent / seconds } else { 0.0 };
     stats.mean_running = if seconds > silent { duty_seconds / (seconds - silent) } else { 0.0 };
-    if !averages.is_empty() {
-        let at = (0.99 * (averages.len() - 1) as f64) as usize;
-        let (_, p99, above) = averages.select_nth_unstable_by(at, f32::total_cmp);
-        stats.p99_c = f64::from(*p99);
-        stats.peak_c = f64::from(above.iter().copied().max_by(f32::total_cmp).unwrap_or(*p99));
+    if let Some((peak, p99)) = averages.peak_and_p99() {
+        (stats.peak_c, stats.p99_c) = (peak.into(), p99.into());
     }
     stats
+}
+
+/// The highest hundredth of many values. It is all that the peak and the 99 %
+/// level need, and a list of a whole week for each run would be megabytes.
+struct Highest {
+    count: usize,
+    most: usize,
+    kept: BinaryHeap<Reverse<i32>>,
+}
+
+impl Highest {
+    /// Of `n` values at most.
+    fn of(n: usize) -> Self {
+        let most = n / 100 + 3;
+        Self { count: 0, most, kept: BinaryHeap::with_capacity(most) }
+    }
+
+    /// The bits of a float as a number that sorts like `f32::total_cmp`, and
+    /// back.
+    fn turn(bits: i32) -> i32 {
+        bits ^ (((bits >> 31) as u32) >> 1) as i32
+    }
+
+    fn push(&mut self, v: f32) {
+        self.count += 1;
+        let v = Self::turn(v.to_bits() as i32);
+        if self.kept.len() < self.most {
+            self.kept.push(Reverse(v));
+        } else if self.kept.peek().is_some_and(|lowest| v > lowest.0) {
+            if let Some(mut lowest) = self.kept.peek_mut() {
+                *lowest = Reverse(v);
+            }
+        }
+    }
+
+    fn peak_and_p99(self) -> Option<(f32, f32)> {
+        let last = self.count.checked_sub(1)?;
+        let from_the_top = last - (0.99 * last as f64) as usize;
+        let highest_first = self.kept.into_sorted_vec();
+        let value = |i: usize| highest_first.get(i).map(|v| f32::from_bits(Self::turn(v.0) as u32));
+        Some((value(0)?, value(from_the_top)?))
+    }
 }
 
 /// A calmer version of a channel whose fans start too often, with what it
@@ -507,11 +545,11 @@ mod tests {
     fn cooling_is_measured_from_the_starts_and_stops() {
         let (ch, app, truth) = cycling();
         let rec = machine(&ch, &app, &truth, 40_000, 30.0);
-        let fit = Cooling::fit(&rec, &[]);
+        let fit = Cooling::fit(&rec);
         assert!(fit.measured);
         assert!((fit.full / truth.full - 1.0).abs() < 0.25, "{fit:?}");
         assert!((fit.passive / truth.passive - 1.0).abs() < 0.35, "{fit:?}");
-        assert!(!Cooling::fit(&Recorded::default(), &[]).measured);
+        assert!(!Cooling::fit(&Recorded::default()).measured);
     }
 
     #[test]
@@ -536,7 +574,7 @@ mod tests {
         let real_mean = real.temp.iter().map(|t| f64::from(*t)).sum::<f64>() / real.temp.len() as f64;
         // The prediction from the record of the first curve, with rates
         // measured from that record.
-        let r = replay(&rec, &Cooling::fit(&rec, &[]), &other, &app);
+        let r = replay(&rec, &Cooling::fit(&rec), &other, &app);
         let mean = r.temp.iter().map(|t| f64::from(*t)).sum::<f64>() / r.temp.len() as f64;
         assert!((mean - real_mean).abs() < 1.5, "mean {mean} vs {real_mean}");
         let ratio = f64::from(r.stats.starts) / real_starts;
@@ -560,6 +598,21 @@ mod tests {
         quiet.points[1].temp_c = 55.0;
         let rec = machine(&quiet, &app, &truth, 40_000, 30.0);
         assert!(calmer(&rec, &truth, &quiet, &app).is_none());
+    }
+
+    #[test]
+    fn the_highest_hundredth_is_enough_for_the_peak_and_the_level() {
+        let mut rng = crate::rng::Rng::new(3);
+        for n in [0, 1, 2, 3, 99, 100, 101, 1000, 12_345] {
+            // Slow swings, as an average has them, below zero too.
+            let all: Vec<f32> = (0..n).map(|i| ((i as f64 / 300.0).sin() * 40.0 + rng.next_f64()) as f32).collect();
+            let mut highest = Highest::of(n);
+            all.iter().for_each(|v| highest.push(*v));
+            let mut sorted = all.clone();
+            sorted.sort_by(f32::total_cmp);
+            let truth = sorted.last().map(|peak| (*peak, sorted[(0.99 * (n - 1) as f64) as usize]));
+            assert_eq!(highest.peak_and_p99(), truth, "of {n}");
+        }
     }
 
     #[test]
