@@ -49,6 +49,8 @@ struct Window {
     mouse: Option<Point>,
     /// Halves of a character that arrive one by one.
     half: Option<u16>,
+    /// The next character is not text.
+    skip: bool,
     scale: f32,
     /// The mode that the window has the size for.
     developer: bool,
@@ -97,6 +99,8 @@ impl Window {
         self.due = None;
         if unsafe { IsIconic(self.hwnd) }.as_bool() {
             self.input = Input::default();
+            self.memory.let_go();
+            self.app.drop_draft();
             return After::default();
         }
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(k.0)) } < 0;
@@ -206,8 +210,10 @@ fn on_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
 }
 
 fn key(code: VIRTUAL_KEY) -> Option<Key> {
-    let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
-    let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(k.0)) } < 0;
+    // AltGr counts as Ctrl and Alt: AltGr+A is an "ą", and AltGr+Z a "ż".
+    let ctrl = down(VK_CONTROL) && !down(VK_MENU);
+    let shift = down(VK_SHIFT);
     Some(match code {
         VK_TAB => Key::Tab,
         VK_RETURN => Key::Enter,
@@ -325,8 +331,14 @@ extern "system" fn on_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             }
             WM_KEYDOWN => match key(VIRTUAL_KEY(wparam.0 as u16)) {
                 Some(k) => {
-                    with(|w| w.input.keys.push(k));
+                    let typing = with(|w| {
+                        w.input.keys.push(k);
+                        w.memory.is_typing()
+                    });
                     step(hwnd);
+                    // A key that has opened a text field comes once more as a
+                    // character, which does not belong into the text.
+                    with(|w| w.skip = typing == Some(false) && w.memory.is_typing());
                     LRESULT(0)
                 }
                 None => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -334,6 +346,9 @@ extern "system" fn on_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             WM_CHAR => {
                 let unit = wparam.0 as u16;
                 let whole = with(|w| {
+                    if std::mem::take(&mut w.skip) {
+                        return false;
+                    }
                     let units = match w.half.take() {
                         Some(first) => vec![first, unit],
                         None if (0xD800..0xDC00).contains(&unit) => {
@@ -501,6 +516,7 @@ pub fn run(place: Option<PathBuf>) -> Result<()> {
             input: Input::default(),
             mouse: None,
             half: None,
+            skip: false,
             scale: GetDpiForWindow(hwnd) as f32 / 96.0,
             developer,
             cursor: Cursor::Arrow,

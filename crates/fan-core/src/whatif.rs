@@ -12,13 +12,15 @@
 //! ```
 //!
 //! The unknown heat of the machine cancels out, so it needs no guess about
-//! the load. What it needs is g, and that is measured from the record itself:
-//! when a fan starts or stops, the slope of the temperature changes at once
-//! while the load stays the same.
+//! the load. What it needs is g, and `cooling` measures that from the record
+//! itself.
 
 use crate::controller::ChannelController;
+use crate::cooling::{Cooling, AMBIENT_C};
 use crate::curve::FanCurve;
 use crate::profile::{ChannelConfig, Profile};
+use crate::proto::ControlInfo;
+use crate::store::{col, Series};
 
 /// Temperature and fans of one channel over time, as recorded.
 #[derive(Debug, Clone, Default)]
@@ -30,31 +32,99 @@ pub struct Recorded {
     /// Speed that the fans really had, as a share of full speed, 0 to 1.
     pub share: Vec<f32>,
     /// The same while the channel asked for 0 %: a GPU driver that has the
-    /// fans back can keep them on. 0 where the channel drove them itself.
+    /// fans back can keep them on. Where the channel drove them itself, what
+    /// the driver did at the nearest stop within a minute, or 0.
     pub hands_off: Vec<f32>,
     pub fans: FanMap,
 }
 
 impl Recorded {
-    /// From the recorded columns: duty in percent, and the speed of the
-    /// fastest fan (NaN = unknown). `min_percent` is the slowest speed that
-    /// the fans can hold.
+    /// From the recorded columns: duty in percent (NaN = the BIOS had the
+    /// fans), and the speed of the fastest fan (NaN = unknown). `min_percent`
+    /// is the slowest speed that the fans can hold.
     pub fn new(t: Vec<f64>, temp: Vec<f32>, out: &[f32], rpm: &[f32], min_percent: f64) -> Self {
         let fans = FanMap::measure(&t, out, rpm, min_percent);
-        let mut share = Vec::with_capacity(t.len());
-        let mut hands_off = Vec::with_capacity(t.len());
-        for (out, rpm) in out.iter().zip(rpm) {
-            let s = match fans.full_rpm {
-                Some(full) if *rpm > 0.0 => (f64::from(*rpm) / full).min(1.2),
-                // A slow fan that the tachometer cannot see still turns.
-                _ if *out > 0.01 => fans.share(f64::from(*out)),
-                _ => 0.0,
-            };
-            share.push(s as f32);
-            hands_off.push(if *out > 0.01 { 0.0 } else { s as f32 });
-        }
+        let share = fans.shares(out, rpm);
+        let hands_off = hands_off(&t, out, &share);
         Self { t, temp, share, hands_off, fans }
     }
+
+    /// The columns that `read` needs.
+    pub fn columns(profile: &Profile, channel: usize) -> Vec<String> {
+        let mut names = vec![col::channel(channel, "raw")];
+        if let Some(ch) = profile.channels.get(channel) {
+            names.extend(ch.sensor_ids.iter().map(|id| col::temp(id)));
+        }
+        for (i, ch) in profile.channels.iter().enumerate() {
+            names.extend(["out", "on"].map(|what| col::channel(i, what)));
+            names.extend(ch.control_ids.iter().map(|id| col::rpm(id)));
+        }
+        names
+    }
+
+    /// A channel's past from the history, and how well its fans cool. None
+    /// when it is not recorded.
+    pub fn read(s: &Series, profile: &Profile, channel: usize, controls: &[ControlInfo]) -> Option<(Self, Cooling)> {
+        // The fastest fan stands for all of them.
+        let fastest = |ch: &ChannelConfig| {
+            let mut rpm = vec![f32::NAN; s.len()];
+            for c in ch.control_ids.iter().filter_map(|id| s.column(&col::rpm(id))) {
+                rpm.iter_mut().zip(c).for_each(|(all, one)| *all = all.max(*one));
+            }
+            rpm
+        };
+        let ch = profile.channels.get(channel)?;
+        // The sensors as they are assigned NOW; what the channel saw at the
+        // time stands in where they were not recorded.
+        let mut temp = vec![f32::NAN; s.len()];
+        for c in ch.sensor_ids.iter().filter_map(|id| s.column(&col::temp(id))) {
+            temp.iter_mut().zip(c).for_each(|(all, one)| *all = all.max(*one));
+        }
+        if let Some(raw) = s.column(&col::channel(channel, "raw")) {
+            temp.iter_mut().zip(raw).filter(|(t, _)| t.is_nan()).for_each(|(t, raw)| *t = *raw);
+        }
+        let rec = Self::new(s.t.clone(), temp, &s.duty(channel)?, &fastest(ch), min_percent(ch, controls));
+        let others: Vec<Vec<f32>> = profile
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(i, other)| *i != channel && !other.control_ids.is_empty())
+            .filter_map(|(i, other)| {
+                let (out, rpm) = (s.duty(i)?, fastest(other));
+                Some(FanMap::measure(&s.t, &out, &rpm, min_percent(other, controls)).shares(&out, &rpm))
+            })
+            .collect();
+        let cooling = Cooling::fit(&rec, &others);
+        Some((rec, cooling))
+    }
+}
+
+/// A replay stops the fans a little earlier or later than they really stopped.
+/// What the driver did then is known from the real stop beside it.
+fn hands_off(t: &[f64], out: &[f32], share: &[f32]) -> Vec<f32> {
+    const NEAR: f64 = 60.0;
+    let mut known = vec![(f64::MAX, 0.0); t.len()]; // how far away, and the speed
+    let mut pass = |order: &mut dyn Iterator<Item = usize>| {
+        let mut last: Option<usize> = None;
+        for i in order {
+            if out[i] <= 0.01 {
+                last = Some(i);
+            }
+            if let Some((away, k)) = last.map(|k| ((t[i] - t[k]).abs(), k)).filter(|(away, _)| *away <= NEAR) {
+                if away < known[i].0 {
+                    known[i] = (away, share[k]);
+                }
+            }
+        }
+    };
+    pass(&mut (0..t.len()));
+    pass(&mut (0..t.len()).rev());
+    known.into_iter().map(|(_, share)| share).collect()
+}
+
+/// The slowest speed that a channel's fans can hold.
+pub fn min_percent(ch: &ChannelConfig, controls: &[ControlInfo]) -> f64 {
+    controls.iter().filter(|c| ch.control_ids.contains(&c.id)).filter_map(|c| c.min_percent).fold(0.0, f64::max)
 }
 
 /// How fast a channel's fans turn at each duty, as a share of full speed.
@@ -72,7 +142,8 @@ impl FanMap {
         let mut seen: Vec<Vec<f32>> = vec![Vec::new(); 101];
         let mut since = 0;
         for i in 0..t.len() {
-            if (out[i] - out[since]).abs() > 0.4 {
+            let same = (out[i] - out[since]).abs() <= 0.4; // false for a NaN
+            if !same {
                 since = i;
             }
             // A request below the minimum is a request for the minimum.
@@ -106,6 +177,17 @@ impl FanMap {
         Self { min_percent, points, full_rpm: Some(full) }
     }
 
+    /// The speed that the fans really had, moment by moment.
+    fn shares(&self, out: &[f32], rpm: &[f32]) -> Vec<f32> {
+        let share = |(out, rpm): (&f32, &f32)| match self.full_rpm {
+            Some(full) if *rpm > 0.0 => (f64::from(*rpm) / full).min(1.2) as f32,
+            // A slow fan that the tachometer cannot see still turns.
+            _ if *out > 0.01 => self.share(f64::from(*out)) as f32,
+            _ => 0.0,
+        };
+        out.iter().zip(rpm).map(share).collect()
+    }
+
     pub fn share(&self, percent: f64) -> f64 {
         if percent <= 0.01 {
             return 0.0;
@@ -131,180 +213,6 @@ impl FanMap {
     }
 }
 
-/// How fast a channel's temperature falls towards the air around it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Cooling {
-    /// Rate with the fans off, per second.
-    pub passive: f64,
-    /// Additional rate at full speed, per second.
-    pub full: f64,
-    /// Whether the record had enough fan changes to measure this, or these
-    /// are typical values.
-    pub measured: bool,
-}
-
-/// Air inside a PC case. Its exact value hardly matters: it scales the
-/// measured rates and the prediction in the same way.
-const AMBIENT_C: f64 = 26.0;
-/// Moving air cools with a little less than its speed.
-const AIR_EXPONENT: f64 = 0.8;
-
-impl Default for Cooling {
-    fn default() -> Self {
-        Self { passive: 2.2e-3, full: 1.3e-2, measured: false }
-    }
-}
-
-impl Cooling {
-    pub fn rate(&self, share: f64) -> f64 {
-        self.passive + self.full * share.max(0.0).powf(AIR_EXPONENT)
-    }
-
-    /// Measure from the record. Falls back to typical values.
-    pub fn fit(rec: &Recorded) -> Self {
-        const AROUND: f64 = 40.0;
-        let n = rec.t.len();
-        let mut up = Vec::new();
-        let mut down = Vec::new();
-        let mut i = 1;
-        while i < n {
-            let (a, b) = (rec.share[i - 1], rec.share[i]);
-            if (b - a).abs() < 0.05 {
-                i += 1;
-                continue;
-            }
-            // The glide to the new speed belongs to neither side.
-            let mut j = i;
-            while j + 1 < n && rec.t[j + 1] - rec.t[i] < 25.0 && (rec.share[j + 1] - rec.share[j]).abs() > 0.02 {
-                j += 1;
-            }
-            let before = window(&rec.t, rec.t[i] - AROUND, rec.t[i] - 2.0);
-            let after = window(&rec.t, rec.t[j] + 4.0, rec.t[j] + 4.0 + AROUND);
-            let level = |r: &std::ops::Range<usize>| steady(&rec.share[r.clone()]);
-            if let (Some(a), Some(b)) = (level(&before), level(&after)) {
-                let step = b.powf(AIR_EXPONENT) - a.powf(AIR_EXPONENT);
-                if step.abs() > 0.06 {
-                    if let (Some((s0, m0)), Some((s1, m1))) =
-                        (slope(rec, before), slope(rec, after))
-                    {
-                        let above = (m0 + m1) / 2.0 - AMBIENT_C;
-                        if above > 4.0 && (m1 - m0).abs() < 8.0 {
-                            let full = (s0 - s1) / above / step;
-                            if step > 0.0 { up.push(full) } else { down.push(full) };
-                        }
-                    }
-                }
-            }
-            i = j + 1;
-        }
-        // A fan starts while the part warms and stops while it cools, so each
-        // direction alone is biased by the load; their middle is not.
-        let full = match (median(&mut up), median(&mut down)) {
-            (Some(u), Some(d)) if up.len() >= 5 && down.len() >= 5 => (u + d) / 2.0,
-            _ => return Self::default(),
-        };
-        if !(1e-3..=0.15).contains(&full) {
-            return Self::default();
-        }
-        // With the fans off the temperature creeps to its own balance; the
-        // speed of that creep is the passive rate.
-        let passive = fit_passive(rec).unwrap_or(full * 0.17);
-        Self { passive: passive.clamp(full * 0.05, full * 0.6), full, measured: true }
-    }
-}
-
-fn window(t: &[f64], from: f64, to: f64) -> std::ops::Range<usize> {
-    t.partition_point(|x| *x < from)..t.partition_point(|x| *x <= to)
-}
-
-/// The level of a stretch whose fans hold one speed; None when they do not.
-fn steady(share: &[f32]) -> Option<f64> {
-    if share.len() < 10 {
-        return None;
-    }
-    let (lo, hi) = share.iter().fold((f32::MAX, f32::MIN), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
-    (hi - lo < 0.06).then(|| share.iter().map(|s| f64::from(*s)).sum::<f64>() / share.len() as f64)
-}
-
-/// Slope (°/s) and mean of the temperature over a stretch, least squares.
-fn slope(rec: &Recorded, r: std::ops::Range<usize>) -> Option<(f64, f64)> {
-    let (t, y) = (&rec.t[r.clone()], &rec.temp[r]);
-    if t.len() < 10 || t.last()? - t.first()? < 20.0 || y.iter().any(|v| v.is_nan()) {
-        return None;
-    }
-    let n = t.len() as f64;
-    let mt = t.iter().sum::<f64>() / n;
-    let my = y.iter().map(|v| f64::from(*v)).sum::<f64>() / n;
-    let (mut num, mut den) = (0.0, 0.0);
-    for (t, y) in t.iter().zip(y) {
-        num += (t - mt) * (f64::from(*y) - my);
-        den += (t - mt) * (t - mt);
-    }
-    (den > 0.0).then(|| (num / den, my))
-}
-
-fn median(v: &mut [f64]) -> Option<f64> {
-    v.sort_by(f64::total_cmp);
-    v.get(v.len() / 2).copied()
-}
-
-/// Fit T(t) = Tb + (T0 - Tb) e^(-kt) to every long rest of the fans; the
-/// median k is the passive rate.
-fn fit_passive(rec: &Recorded) -> Option<f64> {
-    let mut rates = Vec::new();
-    let n = rec.t.len();
-    let mut i = 0;
-    while i < n && rates.len() < 400 {
-        if rec.share[i] > 0.0 {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < n && rec.share[i] <= 0.0 && (i == start || rec.t[i] - rec.t[i - 1] < 10.0) {
-            i += 1;
-        }
-        // At most ten minutes: later the load has surely changed.
-        let end = start + window(&rec.t[start..i], 0.0, rec.t[start] + 600.0).end;
-        let (t, y) = (&rec.t[start..end], &rec.temp[start..end]);
-        let long = t.len() > 60 && t[t.len() - 1] - t[0] > 150.0;
-        if !long || (y[y.len() - 1] - y[0]).abs() < 3.0 || y.iter().any(|v| v.is_nan()) {
-            continue;
-        }
-        let mut best = (f64::MAX, 0.0);
-        let mut k = 1.0 / 1500.0;
-        while k < 0.05 {
-            let (mut s1, mut s2, mut y0, mut y1) = (0.0, 0.0, 0.0, 0.0);
-            for (t, y) in t.iter().zip(y) {
-                let x = (-k * (t - rec.t[start])).exp();
-                s1 += x;
-                s2 += x * x;
-                y0 += f64::from(*y);
-                y1 += f64::from(*y) * x;
-            }
-            let m = t.len() as f64;
-            let det = m * s2 - s1 * s1;
-            if det.abs() > 1e-9 {
-                let base = (y0 * s2 - y1 * s1) / det;
-                let part = (m * y1 - s1 * y0) / det;
-                let err: f64 = t
-                    .iter()
-                    .zip(y)
-                    .map(|(t, y)| (f64::from(*y) - base - part * (-k * (t - rec.t[start])).exp()).powi(2))
-                    .sum::<f64>()
-                    / m;
-                if err < best.0 {
-                    best = (err, k);
-                }
-            }
-            k *= 1.15;
-        }
-        if best.0 < 0.5 {
-            rates.push(best.1);
-        }
-    }
-    if rates.len() < 5 { None } else { median(&mut rates) }
-}
-
 /// What a run of the controller comes to, in the terms a listener cares about:
 /// what the fans did, not what they were told.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -316,7 +224,8 @@ pub struct Stats {
     pub changes: u32,
     /// Share of the time with the fans standing still, 0 to 1.
     pub silent: f64,
-    /// Mean duty while they run, in percent.
+    /// Mean speed while they run, in percent, as they can hold it: a fan with a
+    /// minimum of 30 % does not run at 10 %.
     pub mean_running: f64,
     /// Highest rolling average, and the level it stays under 99 % of the time.
     pub peak_c: f64,
@@ -362,7 +271,8 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
     let (mut seconds, mut silent, mut duty_seconds) = (0.0, 0.0, 0.0);
     struct Before {
         t: f64,
-        output: f64,
+        /// The speed that they really have, in percent; 0 = standing.
+        speed: f64,
         target: f64,
         share: f64,
     }
@@ -382,7 +292,7 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
             continue;
         }
         let temp = recorded + deviation;
-        let d = controller.step(t, temp, &curve, ch, app, true);
+        let d = controller.step(t, temp, None, &curve, ch, app, true);
         let turning = before.as_ref().is_some_and(|b| b.share > 0.0);
         // A GPU driver that gets running fans back may keep them on, and the
         // record shows when it did. It hardly ever starts them by itself; it
@@ -402,11 +312,12 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
         out.out.push(d.output as f32);
         if let Some(b) = &before {
             seconds += dt;
-            if b.share <= 0.0 { silent += dt } else { duty_seconds += b.output * dt }
+            if b.share <= 0.0 { silent += dt } else { duty_seconds += b.speed * dt }
             out.stats.starts += u32::from(b.share <= 0.0 && share > 0.0);
             out.stats.changes += u32::from((b.target - d.target).abs() > 0.5);
         }
-        before = Some(Before { t, output: d.output, target: d.target, share });
+        let speed = if share > 0.0 { d.output.max(rec.fans.min_percent) } else { 0.0 };
+        before = Some(Before { t, speed, target: d.target, share });
 
         let next = rec.t.get(i + 1).map_or(0.0, |next| (next - t).min(10.0));
         let was = cooling.rate(f64::from(rec.share[i]));
@@ -499,7 +410,7 @@ mod tests {
         let fans = FanMap { min_percent, ..Default::default() };
         let (mut t, mut temps, mut out, mut rpm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for s in 0..seconds {
-            let d = c.step(s as f64, temp, &curve, ch, app, true);
+            let d = c.step(s as f64, temp, None, &curve, ch, app, true);
             let share = fans.share(d.output);
             t.push(s as f64);
             temps.push(temp as f32);
@@ -529,11 +440,11 @@ mod tests {
     fn cooling_is_measured_from_the_starts_and_stops() {
         let (ch, app, truth) = cycling();
         let rec = machine(&ch, &app, &truth, 40_000, 30.0);
-        let fit = Cooling::fit(&rec);
+        let fit = Cooling::fit(&rec, &[]);
         assert!(fit.measured);
         assert!((fit.full / truth.full - 1.0).abs() < 0.25, "{fit:?}");
         assert!((fit.passive / truth.passive - 1.0).abs() < 0.35, "{fit:?}");
-        assert!(!Cooling::fit(&Recorded::default()).measured);
+        assert!(!Cooling::fit(&Recorded::default(), &[]).measured);
     }
 
     #[test]
@@ -558,7 +469,7 @@ mod tests {
         let real_mean = real.temp.iter().map(|t| f64::from(*t)).sum::<f64>() / real.temp.len() as f64;
         // The prediction from the record of the first curve, with rates
         // measured from that record.
-        let r = replay(&rec, &Cooling::fit(&rec), &other, &app);
+        let r = replay(&rec, &Cooling::fit(&rec, &[]), &other, &app);
         let mean = r.temp.iter().map(|t| f64::from(*t)).sum::<f64>() / r.temp.len() as f64;
         assert!((mean - real_mean).abs() < 1.5, "mean {mean} vs {real_mean}");
         let ratio = f64::from(r.stats.starts) / real_starts;

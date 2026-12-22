@@ -214,7 +214,7 @@ fn speed_lane(ui: &mut Ui, app: &App, r: Rect, span: Span, cells: &[Cell], ghost
         }
     };
     for (i, c) in cells.iter().enumerate() {
-        if c.is_empty() {
+        if c.out.1.is_nan() {
             close(&mut run);
         } else {
             run.push(pt(r.x + i as f32, y(c.out.1)));
@@ -226,8 +226,32 @@ fn speed_lane(ui: &mut Ui, app: &App, r: Rect, span: Span, cells: &[Cell], ghost
     if let Some(g) = ghost {
         trace(ui, r, g.out.iter().copied(), y, 1.6, STRONG, Dash::Solid);
     }
-    if span.to - span.from <= 7200.0 && ghost.is_none() {
-        stops(ui, app, r, span, cells);
+    if ghost.is_none() {
+        not_driven(ui, r, cells);
+        if span.to - span.from <= 7200.0 {
+            stops(ui, app, r, span, cells);
+        }
+    }
+}
+
+/// Where the BIOS had the fans, the lane has a hole, and says why.
+fn not_driven(ui: &mut Ui, r: Rect, cells: &[Cell]) {
+    let w = ui.p.width("not driven", SMALL);
+    let mut i = 0;
+    while i < cells.len() {
+        let begin = i;
+        while i < cells.len() && cells[i].is_not_driven() {
+            i += 1;
+        }
+        let room = (i - begin) as f32;
+        if room > 0.0 {
+            let hole = rect(r.x + begin as f32, r.y, room, r.h);
+            ui.p.fill(hole, 0.0, WHITE.alpha(0.03));
+            if room > w + 8.0 {
+                ui.p.text(rect(hole.x, r.bottom() - 18.0, room, 14.0), "not driven", SMALL, FAINT, Align::Center);
+            }
+        }
+        i = i.max(begin + 1);
     }
 }
 
@@ -240,7 +264,8 @@ fn stops(ui: &mut Ui, app: &App, r: Rect, span: Span, cells: &[Cell]) {
             i += 1;
         }
         // A stop that touches an edge or a hole began or ended elsewhere.
-        let whole = begin > 0 && i < cells.len() && !cells[begin - 1].is_empty() && !cells[i].is_empty();
+        let known = |c: &Cell| !c.out.1.is_nan();
+        let whole = begin > 0 && i < cells.len() && known(&cells[begin - 1]) && known(&cells[i]);
         let live = i == cells.len() && app.view.end.is_none();
         if i > begin && (whole || live) && !(live && begin == 0) {
             let seconds = (i - begin) as f64 / cells.len() as f64 * (span.to - span.from);
@@ -277,11 +302,7 @@ const STEPS: [f64; 18] = [
 fn time_axis(ui: &mut Ui, span: Span, r: Rect) {
     let per_label = (span.to - span.from) / f64::from(span.r.w / 78.0);
     let step = STEPS.into_iter().find(|s| *s >= per_label).unwrap_or(STEPS[STEPS.len() - 1]);
-    // Steps count from local midnight.
-    let c = local(span.to);
-    let offset = clock::unix(c.year, c.month, c.day, c.hour, c.minute, c.second) as f64 - span.to.floor();
-    let mut t = ((span.from + offset) / step).ceil() * step - offset;
-    while t <= span.to {
+    for t in grid(span.from, span.to, step, offset) {
         let x = span.x(t);
         ui.p.line(pt(x, span.r.y), pt(x, span.r.bottom()), 1.0, HAIR.fade(0.8), Dash::Solid);
         let c = local(t);
@@ -297,8 +318,27 @@ fn time_axis(ui: &mut Ui, span: Span, r: Rect) {
         if place.x > span.r.x - 24.0 && place.right() < span.r.right() + 14.0 {
             ui.p.text(place, &label, AXIS, if midnight { BODY } else { QUIET }, Align::Center);
         }
-        t += step;
     }
+}
+
+/// Seconds that local time is ahead of UTC at a moment.
+fn offset(t: f64) -> f64 {
+    let c = local(t);
+    clock::unix(c.year, c.month, c.day, c.hour, c.minute, c.second) as f64 - t.floor()
+}
+
+/// The round moments of local time in a stretch. The clocks can change within
+/// it, so each moment is looked up with the offset of its own.
+fn grid(from: f64, to: f64, step: f64, offset: impl Fn(f64) -> f64) -> Vec<f64> {
+    let first = ((from + offset(from)) / step).floor() as i64;
+    let last = ((to + offset(to)) / step).ceil() as i64;
+    let mut out: Vec<f64> = (first..=last)
+        .map(|n| n as f64 * step)
+        .map(|wall| wall - offset(wall - offset(wall)))
+        .filter(|t| (from..=to).contains(t))
+        .collect();
+    out.dedup(); // the hour that a clock change leaves out
+    out
 }
 
 /// Wheel, drag and double-click. Returns the moment under the pointer.
@@ -356,7 +396,7 @@ fn header(ui: &mut Ui, app: &mut App, mut r: Rect, cells: &[Cell], cools: HeatSo
         Some(c) => {
             words.push((format!("average {}", degrees(c.average.1.into())), BODY));
             words.push((format!("now {}", degrees(c.raw.1.into())), QUIET));
-            words.push((format!("fan {:.0}%", c.out.1), BODY));
+            words.push((if c.is_not_driven() { "not driven".into() } else { format!("fan {:.0}%", c.out.1) }, BODY));
             for (on, name, v) in [(cools.cpu, "CPU", c.cpu), (cools.gpu, "GPU", c.gpu)] {
                 if on && !v.is_nan() {
                     words.push((format!("{name} {v:.1} GHz"), QUIET));
@@ -412,5 +452,22 @@ fn events(ui: &mut Ui, app: &App, span: Span, x: f32, r: Rect) {
     ui.p.stroke(plate, 6.0, 1.0, WHITE.alpha(0.14));
     for (i, line) in lines.iter().enumerate() {
         ui.p.text(rect(plate.x + 10.0, plate.y + 5.0 + 17.0 * i as f32, w, 17.0), line, SMALL, BODY, Align::Left);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_begin_at_midnight_on_both_sides_of_a_clock_change() {
+        // Warsaw, 2027-03-28 01:00 UTC: from one hour ahead to two.
+        let change = clock::unix(2027, 3, 28, 1, 0, 0) as f64;
+        let offset = |t: f64| if t < change { 3600.0 } else { 7200.0 };
+        let days = grid(change - 2.0 * 86_400.0, change + 2.0 * 86_400.0, 86_400.0, offset);
+        let hours: Vec<u8> = days.iter().map(|t| clock::civil(*t as i64).hour).collect();
+        assert_eq!(hours, [23, 23, 22, 22], "midnight in UTC, before and after");
+        let step = grid(change - 7200.0, change + 7200.0, 3600.0, offset);
+        assert!(step.windows(2).all(|w| w[1] - w[0] == 3600.0), "{step:?}");
     }
 }

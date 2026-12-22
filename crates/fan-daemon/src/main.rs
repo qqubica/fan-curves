@@ -40,15 +40,23 @@ mod shared;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-/// Exit codes of the engine, and of the daemon as a whole. 0 to 2 are final
-/// for `start-daemon.vbs`, which starts the daemon again after anything else.
+/// Exit codes. `start-daemon.vbs` takes DONE, USAGE and REFUSED as final and
+/// starts the daemon again after anything else.
 mod exit {
     pub const DONE: i32 = 0;
-    pub const REFUSED: i32 = 1;
+    /// A command did not work. The daemon itself never ends with this: Task
+    /// Manager and `taskkill` give it to every process that they end, and that
+    /// is a crash.
+    pub const FAILED: i32 = 1;
     pub const USAGE: i32 = 2;
     /// The hardware did not answer; it may a little later (engine only).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub const TRY_AGAIN: i32 = 3;
+    /// Another daemon runs, or this one lacks the rights.
+    pub const REFUSED: i32 = 4;
+    /// Windows ends the session (engine only).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const SESSION_ENDS: i32 = 5;
 }
 
 const USAGE: &str = "\
@@ -182,7 +190,7 @@ fn act(mode: Mode, options: &run::Options) -> i32 {
         Ok(()) => exit::DONE,
         Err(e) => {
             eprintln!("{e}");
-            exit::REFUSED
+            exit::FAILED
         }
     }
 }
@@ -199,11 +207,14 @@ fn start(options: &run::Options) -> i32 {
     if let Some(p) = &options.profile {
         pass_on.extend(["--profile".to_string(), p.display().to_string()]);
     }
+    if !options.apply {
+        pass_on.push("--no-apply".into());
+    }
     if options.sim {
         pass_on.push("--sim".into());
         return guardian::run(None, &pass_on);
     }
-    guardian::run(Some(&run::config_dir()), &pass_on)
+    guardian::run(Some(&fan_core::config_dir()), &pass_on)
 }
 
 /// On Linux the service manager is the guardian.
@@ -231,7 +242,7 @@ fn history_dir() -> PathBuf {
         let i: fan_core::proto::Inventory = client.ask(&fan_core::proto::Request::Inventory).ok()?;
         (!i.history_dir.is_empty()).then(|| i.history_dir.into())
     };
-    ask().unwrap_or_else(|| run::history_dir(&run::config_dir()))
+    ask().unwrap_or_else(|| run::history_dir(&fan_core::config_dir()))
 }
 
 fn print_journal(hours: f64) -> std::io::Result<()> {
@@ -281,7 +292,7 @@ fn probe() -> std::io::Result<()> {
 #[cfg(windows)]
 fn probe() -> std::io::Result<()> {
     use fan_core::HardwareBackend;
-    match nct6686::Nct6686Backend::detect(&run::firmware_record(&run::config_dir())) {
+    match nct6686::Nct6686Backend::detect(&firmware_record()) {
         Ok(mut board) => {
             board.update();
             println!("{}", board.report()?);
@@ -311,25 +322,29 @@ fn probe() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Two controllers on one fan undo each other's work, and a test cannot tell
-/// which of them it sees.
 #[cfg(windows)]
-fn refuse_beside_a_daemon() -> std::io::Result<()> {
-    match fan_core::client::Client::connect() {
-        Ok(_) => Err(std::io::Error::other("a fan-daemon is running and has the fans; stop it first (--send shutdown)")),
-        Err(_) => Ok(()),
-    }
+fn firmware_record() -> PathBuf {
+    fan_core::firmware::Record::path_in(&fan_core::config_dir())
+}
+
+/// Two controllers on one fan undo each other's work, and a test cannot tell
+/// which of them it sees. So a test takes the daemon's place: while it holds
+/// the socket, none runs and none can start.
+#[cfg(windows)]
+fn take_the_place_of_the_daemon() -> std::io::Result<interprocess::local_socket::Listener> {
+    let taken = |e| std::io::Error::other(format!("a fan-daemon runs and has the fans; stop it first (--send shutdown): {e}"));
+    ipc::bind().map_err(taken)
 }
 
 #[cfg(windows)]
 fn test_header(header: usize, percent: f64) -> std::io::Result<()> {
-    refuse_beside_a_daemon()?;
-    nct6686::Nct6686Backend::detect(&run::firmware_record(&run::config_dir()))?.selftest_write(header, percent)
+    let _place = take_the_place_of_the_daemon()?;
+    nct6686::Nct6686Backend::detect(&firmware_record())?.selftest_write(header, percent)
 }
 
 #[cfg(windows)]
 fn test_gpu(fan: usize, percent: f64) -> std::io::Result<()> {
-    refuse_beside_a_daemon()?;
+    let _place = take_the_place_of_the_daemon()?;
     let mut gpu = nvml::Nvml::open()?;
     let (id, rpm) = (format!("/nvidiagpu/0/control/{fan}"), format!("/nvidiagpu/0/fan/{fan}"));
     if !gpu.controls().iter().any(|c| c.id == id) {

@@ -38,6 +38,16 @@ impl Client {
     }
 }
 
+/// Whether the fans of this PC stand at the last speed that a daemon gave
+/// them. For a client that gets no answer: then nobody is in charge of them.
+pub fn fans_are_orphaned() -> bool {
+    #[cfg(windows)]
+    if std::env::var_os("FAN_CURVES_SOCKET").is_none() {
+        return crate::firmware::orphaned(&crate::config_dir());
+    }
+    false
+}
+
 /// Start the installed daemon. It needs administrator rights, which its logon
 /// task has and this process does not.
 #[cfg(windows)]

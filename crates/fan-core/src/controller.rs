@@ -76,13 +76,16 @@ impl ChannelController {
         true
     }
 
-    /// One step at monotonic time `now` (seconds). `driving` says whether the
-    /// output will be written; without it only the averaging and the curve
-    /// logic run.
+    /// One step at monotonic time `now` (seconds). `part` is the own
+    /// temperature of what the channel cools, when it is known: the curve never
+    /// sees it, the trial stops do. `driving` says whether the output will be
+    /// written; without it only the averaging and the curve logic run.
+    #[allow(clippy::too_many_arguments)] // all of it changes from tick to tick
     pub fn step(
         &mut self,
         now: f64,
         temp: f64,
+        part: Option<f64>,
         curve: &FanCurve,
         ch: &ChannelConfig,
         app: &Profile,
@@ -145,6 +148,7 @@ impl ChannelController {
             probe.stable_range_c = app.stop_probe_stable_range_c;
             probe.fail_retry_seconds = app.stop_probe_retry_seconds;
             probe.max_temp_c = app.stop_probe_max_temp_c;
+            probe.part_temp_c = part;
             d.output = probe.step(now, temp, d.output);
             if probe.holding() {
                 d.reason = OutputReason::StopProbe;

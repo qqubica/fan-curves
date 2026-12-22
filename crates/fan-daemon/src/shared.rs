@@ -49,14 +49,17 @@ struct Control {
 }
 
 struct Saver {
-    /// The profile as it is on disk.
-    saved: Profile,
-    edited: Option<Instant>,
+    /// The profile as the journal knows it.
+    told: Profile,
+    /// When to write the file; None = it is up to date.
+    due: Option<Instant>,
     failed: bool,
 }
 
 /// Edits come in bursts; the file is written once they have settled.
 const SETTLE: Duration = Duration::from_secs(1);
+/// Another program can hold the file for a while.
+const SAVE_AGAIN: Duration = Duration::from_secs(10);
 /// A client that waits for news gets an answer after this long in any case.
 const LONG_POLL: Duration = Duration::from_secs(3);
 
@@ -90,7 +93,7 @@ impl Shared {
             changed: Condvar::new(),
             control: Mutex::default(),
             wake: Condvar::new(),
-            saver: Mutex::new(Saver { saved, edited: None, failed: false }),
+            saver: Mutex::new(Saver { told: saved, due: None, failed: false }),
             autostart: Arc::new(Mutex::new(autostart)),
             profile_path,
             read_only,
@@ -185,7 +188,7 @@ impl Shared {
             view.status.profile_revision += 1;
             view.status.profile_revision
         });
-        self.saver.lock().unwrap().edited = Some(Instant::now());
+        self.saver.lock().unwrap().due = Some(Instant::now() + SETTLE);
         revision
     }
 
@@ -212,12 +215,12 @@ impl Shared {
     /// changed into the journal.
     pub fn save_if_due(&self, now: bool) {
         let mut saver = self.saver.lock().unwrap();
-        if !saver.edited.is_some_and(|t| now || t.elapsed() >= SETTLE) {
+        if !saver.due.is_some_and(|t| now || Instant::now() >= t) {
             return;
         }
-        saver.edited = None;
+        saver.due = None;
         let profile = self.view(|v| v.profile.clone());
-        let renamed = profile.name != saver.saved.name && profile.name != "Custom";
+        let renamed = profile.name != saver.told.name && profile.name != "Custom";
         let inventory = self.view(|v| v.inventory.clone());
         let name = |id: &str| {
             let given = profile.names.get(id).cloned();
@@ -228,19 +231,22 @@ impl Shared {
         let changes = if renamed {
             vec![format!("preset: {}", profile.name)]
         } else {
-            profile.changes_in_words(&saver.saved, &name)
+            profile.changes_in_words(&saver.told, &name)
         };
         for text in changes {
             self.event(Kind::User, text);
         }
         if !self.read_only {
             let result = profile.save(&self.profile_path);
-            if let (Err(e), false) = (&result, saver.failed) {
-                self.event(Kind::Fault, format!("the profile could not be saved: {e}"));
+            match (&result, saver.failed) {
+                (Err(e), false) => self.event(Kind::Fault, format!("the profile could not be saved ({e}); it is tried again")),
+                (Ok(()), true) => self.event(Kind::System, "the profile is saved now"),
+                _ => {}
             }
             saver.failed = result.is_err();
+            saver.due = result.is_err().then(|| Instant::now() + SAVE_AGAIN);
         }
-        saver.saved = profile;
+        saver.told = profile;
     }
 
     // ---- the tick loop's own state ----

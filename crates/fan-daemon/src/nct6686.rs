@@ -15,13 +15,14 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fan_core::backend::{
     ControlTruth, HardwareBackend, HwControl, HwSensor, SensorKind, SensorRole,
 };
-use serde::{Deserialize, Serialize};
+use fan_core::firmware::{Record, Saved};
+use fan_core::journal::Kind;
 
 use crate::pawnio::{self, HwMutex, Module};
 
@@ -166,77 +167,6 @@ impl<P: Ports> Ec<P> {
     }
 }
 
-/// What the firmware had in a header before this program touched it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Saved {
-    mode_bit: u8,
-    command: u8,
-}
-
-/// The firmware's state of every header that we drive, on disk until the
-/// header is given back. After a crash the chip holds OUR last duty; without
-/// this record the next start would take that for the firmware's and "give
-/// back" a frozen fan.
-#[derive(Default, Serialize, Deserialize)]
-struct FirmwareRecord {
-    /// Unix time of the boot that this belongs to.
-    boot: f64,
-    headers: HashMap<usize, Saved>,
-    #[serde(skip)]
-    path: Option<PathBuf>,
-    #[serde(skip)]
-    changed: bool,
-}
-
-impl FirmwareRecord {
-    fn load(path: &Path) -> Self {
-        let boot = boot_time();
-        let old: Option<Self> =
-            std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let mut me = old.filter(|r| (r.boot - boot).abs() < 120.0).unwrap_or_default();
-        me.boot = boot;
-        me.path = Some(path.to_path_buf());
-        me
-    }
-
-    fn remember(&mut self, header: usize, saved: Saved) {
-        self.headers.insert(header, saved);
-        self.changed = true;
-    }
-
-    /// The firmware has this header back, so the chip is the record again.
-    fn forget(&mut self, header: usize) {
-        self.changed |= self.headers.remove(&header).is_some();
-    }
-
-    fn save(&mut self) {
-        if !std::mem::take(&mut self.changed) {
-            return;
-        }
-        let Some(path) = &self.path else { return };
-        if self.headers.is_empty() {
-            let _ = std::fs::remove_file(path);
-            return;
-        }
-        let _ = path.parent().map(std::fs::create_dir_all);
-        if let Ok(json) = serde_json::to_vec(self) {
-            let _ = std::fs::write(path, json);
-        }
-    }
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetTickCount64() -> u64;
-}
-
-fn boot_time() -> f64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
-    now - unsafe { GetTickCount64() } as f64 / 1000.0
-}
-
 #[derive(Debug, Clone, Default)]
 struct Header {
     /// Some = this program has written to the header since the last hand-back.
@@ -247,15 +177,19 @@ struct Header {
     /// The chip's command byte and output duty, read back.
     command: Option<u8>,
     driven: Option<u8>,
+    /// The chip has put something out here since the start. A header without a
+    /// fan never does, so its 0 says nothing.
+    live: bool,
     /// Commits in a row after which the chip did not hold our command.
     misses: u8,
     /// The chip has held a command of ours since the header was claimed.
     held: bool,
     overwritten: u32,
-    /// Ticks in a row in which the output differed from a settled command,
-    /// and whether it ever followed one (a header without a fan never does).
-    astray: u8,
-    follows: bool,
+    /// Ticks in a row in which the output differed from a settled command.
+    astray: u32,
+    /// The next write gets a config phase of its own, because the output did
+    /// not follow the last one.
+    alone: bool,
 }
 
 /// So many commits may miss before a header counts as lost. The bus belongs
@@ -265,24 +199,51 @@ struct Header {
 const PATIENCE: u8 = 3;
 /// Differences below this are rounding inside the EC.
 const DUTY_TOLERANCE: u8 = 8;
-const ASTRAY_TICKS: u8 = 8;
+const ASTRAY_TICKS: u32 = 8;
+/// So often a phase for a group must fail, and one for each header work,
+/// before this board counts as one that takes only one at a time.
+const PROOFS: u32 = 3;
 
 /// The eight fan headers: what we want from them, what the chip holds, and
 /// what the firmware must get back.
 struct Headers {
     list: [Header; HEADERS],
-    record: FirmwareRecord,
+    record: Record,
+    /// The record could not be written the last time.
+    unsaved: bool,
     /// This board takes only one header per config phase.
     one_by_one: bool,
+    /// How often that showed: in the commands of a group, in its outputs.
+    lost_in_group: u32,
+    followed_alone: u32,
     /// The write that ends a config phase failed: it is still open, and the
     /// chip does not act on its commands.
     phase_open: bool,
-    notes: Vec<String>,
+    notes: Vec<(Kind, String)>,
 }
 
 impl Headers {
-    fn new(record: FirmwareRecord) -> Self {
-        Self { list: Default::default(), record, one_by_one: false, phase_open: false, notes: Vec::new() }
+    fn new(record: Record) -> Self {
+        Self {
+            list: Default::default(),
+            record,
+            unsaved: false,
+            one_by_one: false,
+            lost_in_group: 0,
+            followed_alone: 0,
+            phase_open: false,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Take over what an engine that crashed has left behind. All of it goes
+    /// back to the firmware with the next commit, except what this engine
+    /// drives by then.
+    fn adopt(&mut self) {
+        for (i, saved) in self.record.headers().filter(|(i, _)| *i < HEADERS).collect::<Vec<_>>() {
+            self.list[i].saved.get_or_insert(saved);
+            self.give_back(i);
+        }
     }
 
     fn drive(&mut self, header: usize, duty: u8) {
@@ -307,6 +268,7 @@ impl Headers {
         for (i, h) in self.list.iter_mut().enumerate() {
             if let Ok(duty) = ec.read(PWM_READ_BASE + i as u16) {
                 h.driven = Some(duty);
+                h.live |= duty > 0;
             }
             if h.saved.is_none() {
                 continue;
@@ -315,40 +277,49 @@ impl Headers {
             if h.held && h.command.is_some() && h.command != Some(command) {
                 h.overwritten += 1;
                 if h.overwritten.is_power_of_two() {
-                    self.notes.push(format!(
+                    let text = format!(
                         "{}: something else changed the speed to {:.0}% ({} times so far); set again",
                         CONTROL_NAMES[i],
                         f64::from(command) / 2.55,
                         h.overwritten
-                    ));
+                    );
+                    self.notes.push((Kind::Fault, text));
                 }
             }
             h.command = Some(command);
-            // The command is in place; does the output follow it?
-            let settled = h.want == h.command;
-            let close = h.driven.is_some_and(|d| d.abs_diff(command) <= DUTY_TOLERANCE);
-            if settled && close {
-                h.follows = true;
+            if h.want != h.command {
                 h.astray = 0;
-            } else if settled && h.follows {
-                h.astray = h.astray.saturating_add(1);
-                if h.astray % ASTRAY_TICKS == 0 {
-                    h.command = None; // write it once more
-                    if h.astray == ASTRAY_TICKS {
-                        self.notes.push(format!(
-                            "{}: the board puts out {:.0}% although {:.0}% is set",
-                            CONTROL_NAMES[i],
-                            f64::from(h.driven.unwrap_or(0)) / 2.55,
-                            f64::from(command) / 2.55
-                        ));
-                    }
-                    if h.astray >= 240 {
-                        h.astray = ASTRAY_TICKS;
-                    }
-                }
-            } else {
-                h.astray = 0;
+                continue;
             }
+            // The command is in place; does the output follow it?
+            if h.driven.is_some_and(|d| d.abs_diff(command) <= DUTY_TOLERANCE) {
+                self.followed_alone += u32::from(h.alone && h.live && h.astray >= ASTRAY_TICKS);
+                h.alone = false;
+                h.astray = 0;
+                continue;
+            }
+            // Write it once more, in a phase of its own, and less and less
+            // often: a header without a fan never follows.
+            h.astray += 1;
+            if h.astray >= ASTRAY_TICKS && (h.astray.is_power_of_two() || h.astray.is_multiple_of(128)) {
+                h.command = None;
+                h.alone = true;
+            }
+            if h.live && h.astray == ASTRAY_TICKS {
+                let (is, set) = (f64::from(h.driven.unwrap_or(0)) / 2.55, f64::from(command) / 2.55);
+                let text = format!("{}: the board puts out {is:.0}% although {set:.0}% is set", CONTROL_NAMES[i]);
+                self.notes.push((Kind::Fault, text));
+            }
+        }
+        // The chip can store the commands of a whole group and act on one.
+        if self.followed_alone >= PROOFS {
+            self.go_one_by_one();
+        }
+    }
+
+    fn go_one_by_one(&mut self) {
+        if !std::mem::replace(&mut self.one_by_one, true) {
+            self.notes.push((Kind::System, "this board takes fan speeds only one at a time; switched to that".into()));
         }
     }
 
@@ -357,43 +328,59 @@ impl Headers {
         self.phase_open || self.list.iter().any(|h| h.giving_back || (h.want.is_some() && h.want != h.command))
     }
 
-    /// Bring the chip in line with what is wanted, in one config phase for
-    /// all headers. Errors leave the work for the next tick.
+    /// Bring the chip in line with what is wanted. Errors leave the work for
+    /// the next tick.
     fn commit<P: Ports>(&mut self, ec: &Ec<P>) {
         if self.phase_open {
             self.close_phase(ec);
+        }
+        // Hand-backs are rare and must work, so each gets a phase of its own:
+        // that is the sequence that has served this chip for months.
+        for i in 0..HEADERS {
+            if self.list[i].giving_back {
+                let _ = self.write_back(ec, i);
+            }
         }
         let mut drive: Vec<usize> = (0..HEADERS)
             .filter(|i| self.list[*i].want.is_some() && self.list[*i].want != self.list[*i].command)
             .collect();
         drive.retain(|i| self.claim(ec, *i));
-        self.record.save(); // before the first write to the chip
-        let back: Vec<usize> = (0..HEADERS).filter(|i| self.list[*i].giving_back).collect();
-        if drive.is_empty() && back.is_empty() {
+        self.write_record(); // before the first write to the chip
+        let (alone, group): (Vec<usize>, Vec<usize>) =
+            drive.into_iter().partition(|i| self.one_by_one || self.list[*i].alone);
+        for i in alone {
+            let _ = self.write(ec, &[i]);
+            self.landed(ec, i);
+        }
+        if group.is_empty() {
             return;
         }
-        let one_by_one = self.one_by_one;
-        if one_by_one {
-            for i in &back { let _ = self.write_phase(ec, &[], &[*i]); }
-            for i in &drive { let _ = self.write_phase(ec, &[*i], &[]); }
-        } else {
-            let _ = self.write_phase(ec, &drive, &back);
+        let _ = self.write(ec, &group);
+        let missed: Vec<usize> = group.iter().copied().filter(|i| !self.landed(ec, *i)).collect();
+        if missed.is_empty() {
+            self.lost_in_group = 0;
+        } else if group.len() > 1 {
+            // Not everywhere. Once more, one by one.
+            let mut all = true;
+            for i in missed {
+                let _ = self.write(ec, &[i]);
+                all &= self.landed(ec, i);
+            }
+            // Once can be a disturbance.
+            self.lost_in_group += u32::from(all);
+            if self.lost_in_group >= PROOFS {
+                self.go_one_by_one();
+            }
         }
-        self.verify(ec, &drive, &back);
-        self.record.save();
-        let missed: Vec<usize> =
-            drive.iter().copied().filter(|i| self.list[*i].command != self.list[*i].want).collect();
-        if missed.is_empty() || one_by_one || drive.len() + back.len() == 1 {
-            return;
+    }
+
+    fn write_record(&mut self) {
+        let error = self.record.save().err();
+        if let (Some(e), false) = (&error, self.unsaved) {
+            let text = format!("cannot write down what the BIOS had in the fan headers ({e}); after a crash they would stay at our last speed");
+            self.notes.push((Kind::Fault, text));
         }
-        // The group did not land everywhere. The sequence with one header per
-        // phase is the one that has driven this chip for months.
-        for i in &missed { let _ = self.write_phase(ec, &[*i], &[]); }
-        self.verify(ec, &missed, &[]);
-        if missed.iter().all(|i| self.list[*i].command == self.list[*i].want) {
-            self.one_by_one = true;
-            self.notes.push("this board takes fan speeds only one at a time; switched to that".into());
-        }
+        self.unsaved = error.is_some();
     }
 
     /// Before the first write: keep what the firmware had.
@@ -401,7 +388,7 @@ impl Headers {
         if self.list[i].saved.is_some() {
             return true;
         }
-        let known = self.record.headers.get(&i).copied();
+        let known = self.record.get(i);
         let saved = known.or_else(|| {
             let mode = ec.read(FAN_CONTROL_MODE_REG).ok()?;
             let command = ec.read(FAN_PWM_COMMAND_BASE + i as u16).ok()?;
@@ -424,59 +411,57 @@ impl Headers {
         ec.ports.sleep(PHASE_WAIT);
     }
 
-    fn write_phase<P: Ports>(&mut self, ec: &Ec<P>, drive: &[usize], back: &[usize]) -> io::Result<()> {
-        let bits = |list: &[usize]| list.iter().fold(0u8, |m, i| m | 1 << i);
-        if !back.is_empty() {
-            // Restore the firmware's own manual-mode bit exactly: clear it if
-            // the BIOS had it clear (we set it), leave it if the BIOS had it
-            // set. This comes before the phase, as in the proven sequence.
-            let mode = ec.read(FAN_CONTROL_MODE_REG)?;
-            let theirs = back.iter().filter_map(|i| self.list[*i].saved).fold(0, |m, s| m | s.mode_bit);
-            ec.write(FAN_CONTROL_MODE_REG, (mode & !bits(back)) | theirs)?;
-        }
+    fn phase<P: Ports>(&mut self, ec: &Ec<P>, commands: impl FnOnce(&Self) -> io::Result<()>) -> io::Result<()> {
         self.phase_open = true; // also when this write reports an error
         let asked = ec.write(FAN_PWM_REQUEST_REG, FAN_CFG_REQ);
         ec.ports.sleep(PHASE_WAIT);
-        let written = asked.and_then(|()| {
-            if !drive.is_empty() {
-                let mode = ec.read(FAN_CONTROL_MODE_REG)?;
-                ec.write(FAN_CONTROL_MODE_REG, mode | bits(drive))?;
-            }
-            for i in drive {
-                if let Some(duty) = self.list[*i].want {
-                    ec.write(FAN_PWM_COMMAND_BASE + *i as u16, duty)?;
-                }
-            }
-            for i in back {
-                if let Some(saved) = self.list[*i].saved {
-                    ec.write(FAN_PWM_COMMAND_BASE + *i as u16, saved.command)?;
-                }
-            }
-            Ok(())
-        });
+        let written = asked.and_then(|()| commands(self));
         self.close_phase(ec);
         written
     }
 
-    /// The command byte is the proof that a write landed; the output duty is
-    /// not (it stays 0 on a header without a fan).
-    fn verify<P: Ports>(&mut self, ec: &Ec<P>, drive: &[usize], back: &[usize]) {
-        for i in drive {
-            let command = ec.read(FAN_PWM_COMMAND_BASE + *i as u16).ok();
-            let h = &mut self.list[*i];
-            h.command = command;
-            if h.command == h.want {
-                h.held = true;
+    /// Our duties for these headers, in one phase.
+    fn write<P: Ports>(&mut self, ec: &Ec<P>, headers: &[usize]) -> io::Result<()> {
+        self.phase(ec, |me| {
+            let mode = ec.read(FAN_CONTROL_MODE_REG)?;
+            ec.write(FAN_CONTROL_MODE_REG, headers.iter().fold(mode, |m, i| m | 1 << i))?;
+            for i in headers {
+                if let Some(duty) = me.list[*i].want {
+                    ec.write(FAN_PWM_COMMAND_BASE + *i as u16, duty)?;
+                }
             }
+            Ok(())
+        })
+    }
+
+    /// Whether the chip has our command. The byte is the proof that the write
+    /// landed; whether the output follows shows in the next ticks.
+    fn landed<P: Ports>(&mut self, ec: &Ec<P>, i: usize) -> bool {
+        let h = &mut self.list[i];
+        h.command = ec.read(FAN_PWM_COMMAND_BASE + i as u16).ok();
+        let landed = h.want.is_some() && h.command == h.want;
+        h.held |= landed;
+        landed
+    }
+
+    /// What the firmware had in this header. When the chip has it again, the
+    /// header is forgotten.
+    fn write_back<P: Ports>(&mut self, ec: &Ec<P>, i: usize) -> io::Result<()> {
+        let Some(saved) = self.list[i].saved else { return Ok(()) };
+        // Its own manual-mode bit exactly: clear if the BIOS had it clear (we
+        // set it), left if the BIOS had it set. This comes before the phase,
+        // as in the proven sequence.
+        let mode = ec.read(FAN_CONTROL_MODE_REG)?;
+        ec.write(FAN_CONTROL_MODE_REG, (mode & !(1 << i)) | saved.mode_bit)?;
+        self.phase(ec, |_| ec.write(FAN_PWM_COMMAND_BASE + i as u16, saved.command))?;
+        // In a phase that is still open the chip acts on nothing.
+        if !self.phase_open && ec.read(FAN_PWM_COMMAND_BASE + i as u16)? == saved.command {
+            let h = &self.list[i];
+            self.list[i] = Header { driven: h.driven, live: h.live, overwritten: h.overwritten, ..Default::default() };
+            self.record.forget(i);
+            self.write_record();
         }
-        for i in back {
-            let command = ec.read(FAN_PWM_COMMAND_BASE + *i as u16).ok();
-            let h = &mut self.list[*i];
-            if h.saved.is_some_and(|s| Some(s.command) == command) {
-                *h = Header { driven: h.driven, overwritten: h.overwritten, ..Default::default() };
-                self.record.forget(*i);
-            }
-        }
+        Ok(())
     }
 
     /// After a commit, or after a tick in which the bus was busy.
@@ -484,6 +469,10 @@ impl Headers {
         for h in &mut self.list {
             h.misses = if h.want.is_some() && h.want != h.command { h.misses.saturating_add(1) } else { 0 };
         }
+    }
+
+    fn most_misses(&self) -> u8 {
+        self.list.iter().map(|h| h.misses).max().unwrap_or(0)
     }
 
     fn holds(&self, i: usize) -> bool {
@@ -514,6 +503,11 @@ fn source_name(source: u8) -> Option<String> {
         s @ 0x50..=0x57 => format!("board virtual sensor {}", s - 0x50),
         _ => return None, // disabled, unknown, or a voltage
     })
+}
+
+/// Whether a slot measures the CPU itself.
+fn is_cpu(source: u8) -> bool {
+    matches!(source & 0x7f, 0x20..=0x27 | 0x30 | 0x42..=0x49)
 }
 
 fn slot_name(slot: u16, source: Option<u8>) -> String {
@@ -576,7 +570,7 @@ impl Nct6686Backend {
             controls: Vec::new(),
             slots: Vec::new(),
             values: HashMap::new(),
-            headers: Headers::new(FirmwareRecord::load(record)),
+            headers: Headers::new(Record::load(record)),
         };
         me.init_and_enumerate()?;
         Ok(me)
@@ -612,11 +606,10 @@ impl Nct6686Backend {
                 continue;
             }
             self.slots.push(slot);
-            self.sensors.push(HwSensor::new(
-                format!("{LPC_PREFIX}/temperature/{slot}"),
-                slot_name(slot, source),
-                SensorKind::Temp,
-            ));
+            let sensor = HwSensor::new(format!("{LPC_PREFIX}/temperature/{slot}"), slot_name(slot, source), SensorKind::Temp);
+            // The board's own reading of the CPU stands in for ours.
+            let die = self.amd.is_none() && source.is_some_and(is_cpu);
+            self.sensors.push(if die { sensor.with_role(SensorRole::CpuDie) } else { sensor });
         }
         for (i, name) in CONTROL_NAMES.iter().enumerate() {
             self.sensors.push(HwSensor::new(format!("{LPC_PREFIX}/fan/{i}"), *name, SensorKind::Rpm));
@@ -707,7 +700,7 @@ impl Nct6686Backend {
                 f64::from(command) / 2.55,
                 f64::from(driven) / 2.55,
                 self.ec.read16(FAN_RPM_BASE + 2 * n)?,
-                self.headers.record.headers.get(&i),
+                self.headers.record.get(i),
             );
         }
         Ok(s)
@@ -795,8 +788,8 @@ fn open_ec(isa: &HwMutex) -> io::Result<(Ec<Module>, u16)> {
 /// still holds the last duty, and nobody watches the temperatures. Returns
 /// how many headers went back.
 pub fn hand_back(record: &Path) -> io::Result<usize> {
-    let record = FirmwareRecord::load(record);
-    if record.headers.is_empty() {
+    let record = Record::load(record);
+    if record.is_empty() {
         return Ok(0);
     }
     let isa = HwMutex::open(HwMutex::ISA_BUS);
@@ -807,12 +800,8 @@ pub fn hand_back(record: &Path) -> io::Result<usize> {
 }
 
 fn give_all_back<P: Ports>(headers: &mut Headers, ec: &Ec<P>) -> io::Result<usize> {
-    let known: Vec<(usize, Saved)> = headers.record.headers.iter().map(|(i, s)| (*i, *s)).collect();
-    let count = known.len();
-    for (i, saved) in known.into_iter().filter(|(i, _)| *i < HEADERS) {
-        headers.list[i].saved = Some(saved);
-        headers.give_back(i);
-    }
+    headers.adopt();
+    let count = headers.list.iter().filter(|h| h.giving_back).count();
     for _ in 0..3 {
         headers.commit(ec);
         if !headers.owes() {
@@ -820,6 +809,14 @@ fn give_all_back<P: Ports>(headers: &mut Headers, ec: &Ec<P>) -> io::Result<usiz
         }
     }
     Err(io::Error::other("the chip did not take the firmware's values back"))
+}
+
+impl Nct6686Backend {
+    /// This process is the one that drives the fans: take over what an engine
+    /// that crashed may have left behind.
+    pub fn take_charge(&mut self) {
+        self.headers.adopt();
+    }
 }
 
 impl HardwareBackend for Nct6686Backend {
@@ -877,8 +874,15 @@ impl HardwareBackend for Nct6686Backend {
     fn commit(&mut self) {
         if self.headers.has_work() {
             // Never write unlocked. A tick may skip its turn when the bus is
-            // busy; a hand-back waits, and what it cannot do now stays owed.
-            let patience = if self.headers.owes() { 1000 } else { 20 };
+            // busy, but not again and again: after the third miss the fans go
+            // to the firmware. A hand-back waits, and what it cannot do now
+            // stays owed.
+            let patience = match self.headers.most_misses() {
+                _ if self.headers.owes() => 1000,
+                0 => 20,
+                1 => 200,
+                _ => 600,
+            };
             if let Some(_guard) = self.isa.lock(patience) {
                 self.headers.commit(&self.ec);
             }
@@ -901,7 +905,8 @@ impl HardwareBackend for Nct6686Backend {
         Some(ControlTruth {
             ours: h.saved.is_some(),
             command: h.command.map(percent),
-            driven: h.driven.map(percent),
+            driven: h.driven.filter(|_| h.live).map(percent),
+            astray: h.live && h.astray >= ASTRAY_TICKS,
             overwritten: h.overwritten,
         })
     }
@@ -913,27 +918,33 @@ impl HardwareBackend for Nct6686Backend {
         }
         for h in &mut self.headers.list {
             h.command = None; // whatever it was, look again
+            h.astray = 0;
         }
     }
 
-    fn take_notes(&mut self) -> Vec<String> {
+    fn take_notes(&mut self) -> Vec<(Kind, String)> {
         std::mem::take(&mut self.headers.notes)
+    }
+
+    fn end(&mut self, patience: Duration) -> Vec<String> {
+        let start = Instant::now();
+        for i in 0..HEADERS {
+            self.headers.give_back(i);
+        }
+        while self.headers.owes() {
+            self.commit(); // waits for the bus by itself
+            if start.elapsed() >= patience {
+                break;
+            }
+        }
+        self.headers.list.iter().zip(CONTROL_NAMES).filter(|(h, _)| h.giving_back).map(|(_, name)| name.into()).collect()
     }
 }
 
 impl Drop for Nct6686Backend {
-    /// The engine has asked for everything back already. This is for what was
-    /// still owed because the bus was busy.
+    /// For the ways out on which nobody has called `end`.
     fn drop(&mut self) {
-        for i in 0..HEADERS {
-            self.headers.give_back(i);
-        }
-        for _ in 0..5 {
-            if !self.headers.owes() {
-                break;
-            }
-            self.commit();
-        }
+        self.end(Duration::from_secs(5));
     }
 }
 
@@ -941,6 +952,9 @@ impl Drop for Nct6686Backend {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    /// Headers with a fan, as on the real board. The others put nothing out.
+    const FANS: u16 = 6;
 
     /// The chip as far as the driver can see it: a page/index/data window over
     /// a register file, a command byte that takes writes only inside a config
@@ -952,7 +966,9 @@ mod tests {
         configuring: Cell<bool>,
         /// Commands that one phase takes; a real chip may have a limit.
         per_phase: usize,
-        taken: Cell<usize>,
+        /// Of those that it takes, so many reach the outputs.
+        acts_on: usize,
+        taken: RefCell<Vec<u16>>,
         slept: Cell<Duration>,
         /// Port accesses that fail, counted down.
         failing: Cell<u32>,
@@ -964,6 +980,7 @@ mod tests {
             regs.insert(FAN_CONTROL_MODE_REG, 0xFF); // as on the real board
             for i in 0..HEADERS as u16 {
                 regs.insert(FAN_PWM_COMMAND_BASE + i, 0x80 + i as u8);
+                regs.insert(PWM_READ_BASE + i, if i < FANS { 0x80 + i as u8 } else { 0 });
             }
             Self {
                 regs: RefCell::new(regs),
@@ -971,7 +988,8 @@ mod tests {
                 index: Cell::new(0),
                 configuring: Cell::new(false),
                 per_phase: usize::MAX,
-                taken: Cell::new(0),
+                acts_on: usize::MAX,
+                taken: RefCell::default(),
                 slept: Cell::new(Duration::ZERO),
                 failing: Cell::new(0),
             }
@@ -983,6 +1001,10 @@ mod tests {
 
         fn command(&self, i: usize) -> u8 {
             self.reg(FAN_PWM_COMMAND_BASE + i as u16)
+        }
+
+        fn output(&self, i: usize) -> u8 {
+            self.reg(PWM_READ_BASE + i as u16)
         }
 
         fn trip(&self) -> io::Result<()> {
@@ -1014,18 +1036,16 @@ mod tests {
                     let is_command = (FAN_PWM_COMMAND_BASE..FAN_PWM_COMMAND_BASE + 8).contains(&addr);
                     if addr == FAN_PWM_REQUEST_REG {
                         self.configuring.set(value == FAN_CFG_REQ);
-                        self.taken.set(0);
-                        if value == FAN_CFG_DONE {
-                            for i in 0..8 {
-                                let duty = self.reg(FAN_PWM_COMMAND_BASE + i);
-                                self.regs.borrow_mut().insert(PWM_READ_BASE + i, duty);
-                            }
+                        let taken = std::mem::take(&mut *self.taken.borrow_mut());
+                        for i in taken.into_iter().take(self.acts_on).filter(|i| *i < FANS) {
+                            let duty = self.reg(FAN_PWM_COMMAND_BASE + i);
+                            self.regs.borrow_mut().insert(PWM_READ_BASE + i, duty);
                         }
                     } else if is_command {
-                        if !self.configuring.get() || self.taken.get() >= self.per_phase {
+                        if !self.configuring.get() || self.taken.borrow().len() >= self.per_phase {
                             return Ok(()); // the chip ignores it, silently
                         }
-                        self.taken.set(self.taken.get() + 1);
+                        self.taken.borrow_mut().push(addr - FAN_PWM_COMMAND_BASE);
                     }
                     self.regs.borrow_mut().insert(addr, value);
                 }
@@ -1044,7 +1064,7 @@ mod tests {
     }
 
     fn headers() -> Headers {
-        Headers::new(FirmwareRecord::default())
+        Headers::new(Record::default())
     }
 
     /// One tick as the engine does it: look, ask, commit.
@@ -1100,6 +1120,23 @@ mod tests {
     }
 
     #[test]
+    fn an_error_in_a_hand_back_only_delays_it() {
+        for (at, fails) in (0..80).flat_map(|at| FAILURES.map(|fails| (at, fails))) {
+            let chip = FakeEc::new();
+            let mut h = headers();
+            tick(&mut h, &chip, &[(0, 51), (3, 51)]);
+            (0..HEADERS).for_each(|i| h.give_back(i));
+            let countdown = Countdown { chip: &chip, left: Cell::new(at), fails };
+            h.commit(&Ec { ports: &countdown, base: 0xA20 });
+            while h.owes() {
+                h.commit(&ec(&chip));
+            }
+            assert!(!chip.configuring.get(), "{fails} failures from access {at}");
+            assert_eq!((chip.output(0), chip.output(3)), (0x80, 0x83), "{fails} failures from access {at}");
+        }
+    }
+
+    #[test]
     fn a_hand_back_that_fails_stays_owed() {
         let chip = FakeEc::new();
         let mut h = headers();
@@ -1126,19 +1163,59 @@ mod tests {
         assert_eq!(h.notes.len(), 1);
     }
 
+    fn less(by: u8) -> Vec<(usize, u8)> {
+        SIX.iter().map(|(i, d)| (*i, d - by)).collect()
+    }
+
     #[test]
     fn a_board_that_takes_one_header_per_phase_is_served_that_way() {
         let mut chip = FakeEc::new();
         chip.per_phase = 1;
         let mut h = headers();
-        tick(&mut h, &chip, &SIX);
+        for by in 0..6 {
+            tick(&mut h, &chip, &less(by * 5));
+            assert!(less(by * 5).iter().all(|(i, d)| chip.output(*i) == *d), "each time: {by}");
+            assert_eq!(h.one_by_one, by >= 2, "three times are no accident");
+        }
+        assert_eq!(h.notes.len(), 1);
+    }
+
+    #[test]
+    fn one_disturbed_phase_changes_nothing_for_good() {
+        let chip = FakeEc::new();
+        let mut h = headers();
+        for by in 0..20 {
+            for (i, duty) in less(by) {
+                h.drive(i, duty);
+            }
+            // Every other time one access in the middle of the group fails.
+            let disturbed = by % 2 == 1;
+            let countdown = Countdown { chip: &chip, left: Cell::new(if disturbed { 25 } else { 10_000 }), fails: 1 };
+            h.commit(&Ec { ports: &countdown, base: 0xA20 });
+            assert_eq!(h.lost_in_group, u32::from(disturbed), "{by}");
+            assert!(less(by).iter().all(|(i, d)| chip.command(*i) == *d), "{by}");
+        }
+        assert!(!h.one_by_one);
+    }
+
+    /// The worst chip: it says yes to every command and acts on one.
+    #[test]
+    fn a_board_that_stores_a_group_and_acts_on_one_header_is_found_out() {
+        let mut chip = FakeEc::new();
+        chip.acts_on = 1;
+        let mut h = headers();
+        for _ in 0..ASTRAY_TICKS + 3 {
+            tick(&mut h, &chip, &SIX);
+        }
         for (i, duty) in SIX {
-            assert_eq!(chip.command(i), duty, "header {i}");
+            assert_eq!(chip.output(i), duty, "header {i}");
         }
         assert!(h.one_by_one);
-        let lower: Vec<_> = SIX.iter().map(|(i, d)| (*i, d - 20)).collect();
-        tick(&mut h, &chip, &lower);
-        assert!(lower.iter().all(|(i, d)| chip.command(*i) == *d));
+        tick(&mut h, &chip, &less(20));
+        assert!(less(20).iter().all(|(i, d)| chip.output(*i) == *d), "at once from now on");
+        (0..HEADERS).for_each(|i| h.give_back(i));
+        h.commit(&ec(&chip));
+        assert!((0..6).all(|i| chip.output(i) == 0x80 + i as u8), "and every fan goes back");
     }
 
     #[test]
@@ -1160,32 +1237,34 @@ mod tests {
 
     #[test]
     fn an_error_never_leaves_the_chip_in_its_config_phase() {
-        for at in 0..60 {
+        for (at, fails) in (0..60).flat_map(|at| FAILURES.map(|fails| (at, fails))) {
             let chip = FakeEc::new();
             let mut h = headers();
             tick(&mut h, &chip, &[(0, 51)]);
             h.drive(0, 102);
-            // One access somewhere in the middle fails, or that and all
-            // that follow in this tick.
-            let countdown = Countdown { chip: &chip, left: Cell::new(at), for_good: at % 2 == 1 };
+            let countdown = Countdown { chip: &chip, left: Cell::new(at), fails };
             h.commit(&Ec { ports: &countdown, base: 0xA20 });
             tick(&mut h, &chip, &[(0, 102)]);
-            assert!(!chip.configuring.get(), "failure at access {at}");
-            assert_eq!(chip.command(0), 102, "failure at access {at}");
+            assert!(!chip.configuring.get(), "{fails} failures from access {at}");
+            assert_eq!(chip.command(0), 102, "{fails} failures from access {at}");
         }
     }
 
-    /// Passes a number of accesses and fails one, or all from there on.
+    /// Passes a number of accesses and fails so many that follow.
     struct Countdown<'a> {
         chip: &'a FakeEc,
         left: Cell<i32>,
-        for_good: bool,
+        fails: i32,
     }
+
+    /// One access, or the three tries to end a phase, or everything for the
+    /// rest of the tick.
+    const FAILURES: [i32; 4] = [1, 3, 8, 10_000];
 
     impl Countdown<'_> {
         fn step(&self) -> io::Result<()> {
             self.left.set(self.left.get() - 1);
-            if self.left.get() == -1 || (self.for_good && self.left.get() < 0) { Err(io::Error::other("port error")) } else { Ok(()) }
+            if (-self.fails..0).contains(&self.left.get()) { Err(io::Error::other("port error")) } else { Ok(()) }
         }
     }
 
@@ -1205,30 +1284,32 @@ mod tests {
     fn the_firmware_state_outlives_a_crash() {
         let path = std::env::temp_dir().join(format!("fan-curves-firmware-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let start = || Headers::new(Record::load(&path));
         let chip = FakeEc::new();
-        let mut h = Headers::new(FirmwareRecord::load(&path));
+        let mut h = start();
         tick(&mut h, &chip, &SIX);
         drop(h); // the process died: the chip still holds our duties
         assert_eq!(chip.command(0), 51);
 
-        // The next start must not take our own duty for the firmware's.
-        let mut h = Headers::new(FirmwareRecord::load(&path));
-        tick(&mut h, &chip, &[(0, 102)]);
-        assert_eq!(h.list[0].saved, Some(Saved { mode_bit: 1, command: 0x80 }));
-
-        // And the guardian can give everything back from the record alone.
-        let mut h = Headers::new(FirmwareRecord::load(&path));
-        assert_eq!(give_all_back(&mut h, &ec(&chip)).unwrap(), 6);
+        // The guardian can give everything back from the record alone.
+        assert_eq!(give_all_back(&mut start(), &ec(&chip)).unwrap(), 6);
         assert!((0..HEADERS).all(|i| chip.command(i) == 0x80 + i as u8));
         assert!(!path.exists(), "nothing is owed any more");
 
-        // A record of another boot is worthless.
-        let mut h = Headers::new(FirmwareRecord::load(&path));
-        tick(&mut h, &chip, &SIX);
-        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        old["boot"] = 1000.0.into();
-        std::fs::write(&path, old.to_string()).unwrap();
-        assert!(FirmwareRecord::load(&path).headers.is_empty());
+        // It could not (the bus was busy), and the next engine must not take
+        // our own duty for the firmware's. This one drives header 0 only.
+        drop({
+            let mut h = start();
+            tick(&mut h, &chip, &SIX);
+            h
+        });
+        let mut h = start();
+        h.adopt();
+        tick(&mut h, &chip, &[(0, 102)]);
+        assert_eq!(h.list[0].saved, Some(Saved { mode_bit: 1, command: 0x80 }));
+        assert_eq!(chip.command(0), 102);
+        assert!((1..HEADERS).all(|i| chip.command(i) == 0x80 + i as u8), "the rest is the BIOS's again");
+        assert_eq!(Record::load(&path).headers().count(), 1);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1245,8 +1326,18 @@ mod tests {
             tick(&mut h, &chip, &[(2, 51), (6, 51)]);
         }
         assert_eq!(h.notes.len(), 1, "{:?}", h.notes);
-        assert!(h.notes[0].contains("System Fan #1"));
+        assert!(h.notes[0].1.contains("System Fan #1"));
         assert!(chip.slept.get() > before, "it tries again now and then");
+        assert!(h.list[2].live && h.list[2].astray >= ASTRAY_TICKS, "and it shows");
+        // A header without a fan puts nothing out, ever. That is no fault,
+        // and costs next to nothing.
+        let before = chip.slept.get();
+        for _ in 0..1000 {
+            tick(&mut h, &chip, &[(6, 51)]);
+            h.give_back(2);
+        }
+        assert_eq!(h.notes.len(), 1, "{:?}", h.notes);
+        assert!(chip.slept.get() - before < PHASE_WAIT * 40);
     }
 
     #[test]
@@ -1259,5 +1350,6 @@ mod tests {
         assert_eq!(source_name(0x0b).unwrap(), "board thermistor 0");
         assert_eq!(source_name(0x18).unwrap(), "board thermistor 13");
         assert_eq!(source_name(0x88), source_name(0x08), "bit 7 is a flag");
+        assert!(is_cpu(0x46) && is_cpu(0xC6) && is_cpu(0x20) && !is_cpu(0x08) && !is_cpu(0x31));
     }
 }

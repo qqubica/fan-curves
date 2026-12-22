@@ -45,7 +45,9 @@ orange dot is now.
 days run again with the new curve: how often the fans would have started, how
 much of the time they would have been off, how fast they would have turned, how
 warm it would have become. The run uses the same controller as the real one, and
-it accounts for the heat that other fan speeds would have left behind.
+it accounts for the heat that other fan speeds would have left behind. How well
+your fans cool is measured from your own record; where that cannot be told, the
+numbers carry a "~".
 
 ![Dragging a step: before and after, over the recorded day](docs/preview.png)
 
@@ -142,7 +144,8 @@ install folder.
   cool. At 100 % every fan header of the PC runs at full speed. Below that, and
   for a stop, only fans that a channel drives and that have a temperature are
   held, and heat ends it: a stop when a channel reaches the limit of the trial
-  stops (at most 80 °C), a slow speed when the curve asks for more.
+  stops (at most 80 °C), a slow speed when the curve asks for more, and both when the
+  CPU or the graphics card itself stays at 90 °C.
 
 The daemon has a command line: `fan-daemon --help` lists it. `--journal` prints what
 happened and why, `--export` writes the history as CSV, `--check` says whether the

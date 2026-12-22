@@ -12,8 +12,9 @@ use fan_core::client::Client;
 use fan_core::proto::{Inventory, ProfileReply, Request, Status};
 use fan_core::Profile;
 
-/// So many ticks in a row must be right.
-const GOOD_TICKS: u32 = 6;
+/// So many ticks in a row must be right. The driver needs eight to be sure
+/// that an output does not follow its command.
+const GOOD_TICKS: u32 = 12;
 /// A command is a byte in the chip, so percent do not come back exactly.
 const ROUNDING: f64 = 1.0;
 
@@ -49,6 +50,10 @@ pub fn judge(s: &Status, i: &Inventory, p: &Profile) -> Vec<String> {
                 Some(has) if (has - want).abs() > ROUNDING => {
                     wrong.push(format!("{} holds {has:.0}% instead of {want:.0}%", c.name));
                 }
+                Some(_) if truth.astray => {
+                    let is = truth.driven.unwrap_or(0.0);
+                    wrong.push(format!("{} was told {want:.0}%, and the hardware puts out {is:.0}%", c.name));
+                }
                 None => wrong.push(format!("{} does not say what it was told", c.name)),
                 Some(_) => {}
             }
@@ -61,23 +66,29 @@ pub fn run(seconds: f64) -> Result<()> {
     let late = |e: Error| Error::other(format!("the daemon does not answer: {e}"));
     let mut c = Client::connect().map_err(late)?;
     let end = Instant::now() + Duration::from_secs_f64(seconds);
-    let (mut good, mut tick) = (0, None);
+    let (mut good, mut state, mut time) = (0, None, 0.0);
     let mut wrong = vec!["the daemon has not ticked yet".to_string()];
     while Instant::now() < end {
         // The answer comes right after a tick, so all three are of the same.
-        let s: Status = c.ask(&Request::Status { after: tick }).map_err(late)?;
+        let s: Status = c.ask(&Request::Status { after: state }).map_err(late)?;
         let i: Inventory = c.ask(&Request::Inventory).map_err(late)?;
         let p: ProfileReply = c.ask(&Request::Profile).map_err(late)?;
-        let first = tick.replace(s.tick).is_none();
-        if first || s.time <= 0.0 {
+        // Commands and events make a new state too, and a daemon that hangs
+        // answers with the old one. Only a tick is a tick.
+        state = Some(s.tick);
+        if s.time <= time {
             continue;
         }
+        time = s.time;
         wrong = judge(&s, &i, &p.profile);
         good = if wrong.is_empty() { good + 1 } else { 0 };
         if good >= GOOD_TICKS {
             print(&s, &i, &p.profile);
             return Ok(());
         }
+    }
+    if wrong.is_empty() {
+        wrong.push(format!("the daemon ticked only {good} times in {seconds:.0} s"));
     }
     Err(Error::other(wrong.join("\n")))
 }
@@ -133,6 +144,10 @@ mod tests {
         let truth = changed.controls[0].truth.as_mut().unwrap();
         truth.command = Some(12.0);
         assert_eq!(judge(&s, &changed, &p), ["CPU Fan holds 12% instead of 30%"]);
+        // It has the command and does not act on it.
+        *changed.controls[0].truth.as_mut().unwrap() =
+            fan_core::ControlTruth { ours: true, command: Some(30.0), driven: Some(18.0), astray: true, overwritten: 0 };
+        assert_eq!(judge(&s, &changed, &p), ["CPU Fan was told 30%, and the hardware puts out 18%"]);
         changed.controls[0].truth.as_mut().unwrap().ours = false;
         assert_eq!(judge(&s, &changed, &p), ["CPU Fan is not driven by this program"]);
         changed.controls.clear();

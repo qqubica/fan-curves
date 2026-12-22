@@ -59,8 +59,9 @@ pub fn window(ui: &mut Ui, app: &mut App) -> Option<Ask> {
     ui.card(center);
     if app.config().is_some() {
         channel::draw(ui, app, center.inset(16.0, 14.0));
-    } else if matches!(app.link, Link::Down(_)) {
-        parts::empty(ui, center, "The daemon is not running", "The BIOS has the fans. The curves come back here as soon as the daemon runs.");
+    } else if let Link::Down { orphaned, .. } = app.link {
+        let who = if orphaned { "Nobody drives the fans: they stay at their last speed." } else { "The BIOS has the fans." };
+        parts::empty(ui, center, "The daemon is not running", &format!("{who} The curves come back here as soon as the daemon runs."));
     }
     if app.developer {
         ui.card(r);
@@ -72,6 +73,11 @@ pub fn window(ui: &mut Ui, app: &mut App) -> Option<Ask> {
     }
     let ask = head_buttons(ui, head);
     ui.finish(whole);
+    // A draft lives in the hand. If the hand is gone without a word (the
+    // window was minimized), what is shown must be what is in force.
+    if !ui.holding() {
+        app.drop_draft();
+    }
     ask
 }
 
@@ -125,6 +131,8 @@ fn hint(ui: &mut Ui, whole: Rect, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use fan_core::insight::{Finding, Fix, Weight};
     use fan_core::journal::{Event, Kind};
     use fan_core::proto::{ControlInfo, Inventory, ProfileReply, Request, SensorInfo, Status};
@@ -165,6 +173,7 @@ mod tests {
             target_percent: 20.0,
             output_percent: 20.0,
             applied: true,
+            in_charge: true,
             rpms: vec![Some(0.0), None],
             stuck: vec![true, false],
             reason,
@@ -205,36 +214,45 @@ mod tests {
             let wave = 45.0 + 10.0 * (i as f32 / 60.0).sin();
             let raw = if i % 97 == 0 { f32::NAN } else { wave + 2.0 };
             for ch in 0..3 {
-                let names = [col::channel(ch, "avg"), col::channel(ch, "raw"), col::channel(ch, "out")];
+                let names = ["avg", "raw", "out", "on"].map(|what| col::channel(ch, what));
                 let out = if wave < 45.0 { 0.0 } else { 20.0 };
-                a.history.fine.push(t, &[(&names[0], wave), (&names[1], raw), (&names[2], out), (col::CPU_CLOCK, 4.4)]);
+                let on = if (1000..1100).contains(&i) { 0.0 } else { 1.0 }; // a pause
+                let row = [wave, raw, out, on];
+                let mut row: Vec<(&str, f32)> = names.iter().map(String::as_str).zip(row).collect();
+                row.push((col::CPU_CLOCK, 4.4));
+                a.history.fine.push(t, &row);
             }
         }
         a.preview = Some(Answer {
             channel: 0,
-            hours: 160.0,
+            era: 0,
+            hours: 100.0,
+            days: 7.0,
             settled: stats(),
             changed: None,
             ghost: None,
             usual: (0..111).map(|t| if (40..60).contains(&t) { 0.05 } else { 0.0 }).collect(),
             peak: 59.0,
+            measured: true,
         });
-        let mut fixed = p.clone();
-        fixed.heat_guard_enabled = true;
-        a.findings = Some(vec![Finding {
+        let finding = |title: &str, label: &str, change: fn(&mut Profile)| Finding {
             weight: Weight::Problem,
             channel: Some(1),
-            title: "The CPU was hot".into(),
+            title: title.into(),
             text: "For long.".into(),
-            fix: Some(Fix { label: "Turn the heat guard on".into(), profile: fixed, effect: None }),
-        }]);
+            fix: Some(Fix { label: label.into(), change: Arc::new(change), effect: None }),
+        };
+        a.findings = Some(vec![
+            finding("The CPU was hot", "Turn the heat guard on", |p| p.heat_guard_enabled = true),
+            finding("The fans start often", "Move the first step", |p| p.channels[1].points[1].temp_c = 41.0),
+        ]);
         let event = |n: u32| Event {
             t: NOW - f64::from(n) * 7000.0,
             kind: Kind::Start,
             channel: Some("Case fans".into()),
             text: format!("started {n}"),
         };
-        a.hear(News::Journal((0..30).rev().map(|n| (u64::from(30 - n), event(n))).collect()));
+        a.hear(News::Journal { events: (0..30).rev().map(|n| (u64::from(30 - n), event(n))).collect(), all: true });
         a
     }
 
@@ -265,7 +283,7 @@ mod tests {
         let states: [(&str, Change); 9] = [
             ("as usual", |_| {}),
             ("no daemon yet", |a| *a = App::new(NOW)),
-            ("the daemon is gone", |a| a.hear(News::Down("The daemon has stopped".into()))),
+            ("the daemon is gone", |a| a.hear(News::Down { why: "The daemon has stopped".into(), orphaned: true })),
             ("no channels", |a| a.profile.channels.clear()),
             ("no history", |a| a.history = Default::default()),
             ("no readings", |a| {
@@ -358,6 +376,17 @@ mod tests {
         assert!(sheet.has("Ctrl+Z takes it back") && !sheet.has("The CPU was hot"));
         look(&mut a, &mut m, Input { keys: vec![Key::Undo], ..Default::default() });
         assert!(!sent(&mut a).unwrap().heat_guard_enabled);
+        // Both fixes of one checkup, one right after the other.
+        let mut a = app();
+        a.tab = Tab::Checkup;
+        assert_eq!(a.profile.name, "Quiet (MacBook-like)");
+        click_on(&mut a, "Turn the heat guard on");
+        a.hint = None;
+        click_on(&mut a, "Move the first step");
+        a.outbox.remove(0);
+        let p = sent(&mut a).unwrap();
+        assert!(p.heat_guard_enabled && p.channels[1].points[1].temp_c == 41.0);
+        assert_eq!(p.name, "Custom", "the curve is no preset any more");
     }
 
     /// The middle of all places where the pointer brings up this label.
@@ -391,6 +420,29 @@ mod tests {
         look(&mut a, &mut m, at(there));
         look(&mut a, &mut m, Input { pressed: true, double: true, ..at(there) });
         assert_eq!(sent(&mut a).unwrap().channels[0].points.len(), points.len());
+    }
+
+    #[test]
+    fn a_slider_that_scrolls_away_is_still_in_the_hand() {
+        let mut a = app();
+        let mut m = Memory::default();
+        let r = look(&mut a, &mut m, Input::default()).find("Ramp up").unwrap();
+        let bar = pt(r.x + 200.0, r.y + 28.0);
+        look(&mut a, &mut m, Input { pressed: true, ..at(bar) });
+        for i in 1..20 {
+            // The wheel turns while the button is down.
+            look(&mut a, &mut m, Input { wheel: if i < 3 { -1.0 } else { 0.0 }, now: f64::from(i), ..at(bar) });
+        }
+        assert!(a.draft.is_some() && a.outbox.is_empty());
+        look(&mut a, &mut m, Input { released: true, now: 20.0, ..at(bar) });
+        assert!(sent(&mut a).is_some_and(|p| p.channels[0].slew_up_percent_per_sec > 9.0) && a.draft.is_none());
+        // The window is minimized under the hand: nothing half done stays.
+        look(&mut a, &mut m, Input { pressed: true, now: 21.0, ..at(where_is(&mut app(), &mut Memory::default(), "from 50° at 10%")) });
+        look(&mut a, &mut m, Input { now: 21.0, ..at(pt(700.0, 200.0)) });
+        assert!(a.draft.is_some());
+        m.let_go();
+        look(&mut a, &mut m, Input { now: 22.0, ..Default::default() });
+        assert!(a.draft.is_none() && a.outbox.is_empty());
     }
 
     #[test]

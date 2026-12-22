@@ -15,6 +15,8 @@ pub struct Record {
     names: Vec<String>,
     layout: (usize, usize, usize),
     before: Vec<ChannelStatus>,
+    /// Said that the history cannot be written.
+    told_trouble: bool,
     /// Told about every event, for the console.
     pub echo: Option<fn(&Event)>,
 }
@@ -36,6 +38,7 @@ impl Record {
             names: Vec::new(),
             layout: (0, 0, 0),
             before: Vec::new(),
+            told_trouble: false,
             echo: None,
         }
     }
@@ -72,13 +75,20 @@ impl Record {
                     Some(c.output_percent),
                     Some(c.target_percent),
                     Some(c.reason.code().into()),
-                    Some(f64::from(u8::from(c.applied))),
+                    Some(f64::from(u8::from(c.in_charge))),
                 ];
                 CHANNEL_COLUMNS.into_iter().zip(cells).map(|((_, scale), v)| (scale, v))
             }))
             .chain([(col::MILLI, hw.cpu_clock_ghz()), (col::MILLI, hw.gpu_clock_ghz())]);
         let cells: Vec<Cell> = self.names.iter().zip(values).map(|(name, (scale, v))| (name.as_str(), scale, v)).collect();
         self.store.push(t, &cells);
+        if self.store.trouble().is_some() != self.told_trouble {
+            self.told_trouble = !self.told_trouble;
+            match self.store.trouble().map(str::to_string) {
+                Some(why) => self.event(t, Kind::Fault, format!("the history cannot be written: {why}")),
+                None => self.event(t, Kind::System, "the history is written again"),
+            }
+        }
 
         for (i, now) in channels.iter().enumerate() {
             for e in journal::changes(t, self.before.get(i), now) {

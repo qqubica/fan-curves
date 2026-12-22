@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use fan_core::backend::{HardwareBackend, HwControl, SensorKind, SensorRole};
+use fan_core::backend::{HardwareBackend, HwControl, HwSensor, SensorKind, SensorRole};
 use fan_core::{ChannelConfig, CurvePoint, Profile};
 
 fn contains(hay: &str, needle: &str) -> bool {
@@ -23,11 +23,32 @@ fn plausible(v: Option<f64>) -> bool {
     matches!(v, Some(t) if t > 5.0 && t < 115.0)
 }
 
-/// The sensor that is known to be the die, or else the best by name.
+/// The sensor that is known to be the die, or else the best by name. What
+/// other tools call a sensor is no name of it: on this project's PC they call a
+/// thermistor on the board "CPU".
 fn find_sensor<B: HardwareBackend>(hw: &B, role: SensorRole, names: &[&str]) -> Option<String> {
     let live = || hw.sensors().iter().filter(|s| s.kind == SensorKind::Temp && plausible(hw.read_value(&s.id)));
-    let by_name = || names.iter().find_map(|n| live().find(|s| contains(&s.name, n)));
+    let own = |s: &HwSensor| s.name.split(" (“").next().unwrap_or_default().to_string();
+    let by_name = || names.iter().find_map(|n| live().find(|s| contains(&own(s), n)));
     live().find(|s| s.role == role).or_else(by_name).map(|s| s.id.clone())
+}
+
+/// The first readings. A channel without a sensor gets one now and keeps it
+/// for good, so this waits a little until the CPU has said something: its bus
+/// can be busy for a moment.
+pub fn wait_for_readings<B: HardwareBackend>(hw: &mut B, profile: &Profile) {
+    hw.update();
+    if profile.channels.iter().all(|c| !c.sensor_ids.is_empty()) {
+        return;
+    }
+    let sees = |hw: &B| hw.sensors().iter().any(|s| s.role == SensorRole::CpuDie && plausible(hw.read_value(&s.id)));
+    for _ in 0..20 {
+        if sees(hw) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        hw.update();
+    }
 }
 
 /// Returns whether the profile changed. The backend must have readings.
@@ -93,7 +114,6 @@ pub fn auto_assign<B: HardwareBackend>(profile: &mut Profile, hw: &B) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fan_core::backend::HwSensor;
     use fan_core::SimulatedBackend;
 
     struct GpuOnly {
@@ -152,6 +172,16 @@ mod tests {
         assert_eq!(p.channels[1].control_ids, [by_hand]);
         assert_eq!(p.channels[2].control_ids, ["/nvidiagpu/0/control/1"]);
         assert_eq!(p.channels[2].sensor_ids, ["/nvidiagpu/0/temperature/0"]);
+    }
+
+    #[test]
+    fn a_sensor_that_others_call_cpu_is_not_the_cpu() {
+        let mut hw = GpuOnly::new();
+        let board = |i: u32, name: &str| HwSensor::new(format!("/lpc/nct6686d/0/temperature/{i}"), name, SensorKind::Temp);
+        hw.sensors.push(board(0, "Board thermistor 14 (“CPU” in other tools)"));
+        assert_eq!(find_sensor(&hw, SensorRole::CpuDie, &["Tctl", "CPU"]), None);
+        hw.sensors.push(board(3, "CPU, read by the board (AMD TSI) (“PCH” in other tools)"));
+        assert_eq!(find_sensor(&hw, SensorRole::CpuDie, &["Tctl", "CPU"]).unwrap(), "/lpc/nct6686d/0/temperature/3");
     }
 
     #[test]

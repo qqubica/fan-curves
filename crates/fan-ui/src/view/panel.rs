@@ -234,7 +234,7 @@ fn reaction(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
     ui.p.text(c.row(20.0), &format!("How {} {verb}", lower_first(&plural(&name))), NAME, STRONG, Align::Left);
     c.row(8.0);
     for k in REACTION {
-        knob(ui, app, &mut c, k);
+        knob(ui, app, &mut c, "", k);
     }
     for g in GROUPS {
         c.row(6.0);
@@ -254,7 +254,7 @@ fn reaction(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
         // on.
         let fade = ui.p.set_fade(if on { 1.0 } else { 0.42 });
         for k in g.knobs {
-            knob(ui, app, &mut c, k);
+            knob(ui, app, &mut c, g.name, k);
         }
         ui.p.set_fade(fade);
     }
@@ -301,13 +301,14 @@ fn lower_first(s: &str) -> String {
     }
 }
 
-fn knob(ui: &mut Ui, app: &mut App, c: &mut Column, k: &Knob) {
+fn knob(ui: &mut Ui, app: &mut App, c: &mut Column, group: &str, k: &Knob) {
     let i = app.channel;
     let row = c.row(17.0);
     let bar = c.row(20.0);
     c.row(7.0);
     let value = (k.get)(app.shown(), i);
-    match ui.slider((k.name, bar.y as i32), bar, value, k.scale) {
+    // Not by its place: the panel can scroll while the hand holds it.
+    match ui.slider((group, k.name), bar, value, k.scale) {
         Slide::Rest => {}
         Slide::Moving(v) => app.edit(false, |p| (k.set)(p, i, v)),
         Slide::Done(v) => app.edit(true, |p| (k.set)(p, i, v)),
@@ -317,7 +318,7 @@ fn knob(ui: &mut Ui, app: &mut App, c: &mut Column, k: &Knob) {
     let w = ui.p.width(&value, VALUE);
     ui.p.text(row.take_right(w + 4.0), &value, VALUE, STRONG, Align::Right);
     ui.p.text(row, k.name, TEXT, BODY, Align::Left);
-    ui.tip(id(("knob", k.name)), rect(row.x, row.y, bar.w, bar.bottom() - row.y), k.tip);
+    ui.tip(id(("knob", group, k.name)), rect(row.x, row.y, bar.w, bar.bottom() - row.y), k.tip);
 }
 
 // ---- fans and sensors ----
@@ -518,7 +519,7 @@ fn checkup_list(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
     if let Some(i) = accept {
         let f = app.findings.as_mut().map(|f| f.remove(i));
         if let Some(fix) = f.and_then(|f| f.fix) {
-            app.accept(fix.profile);
+            app.accept(&fix);
             app.say(format!("Done: {}. Ctrl+Z takes it back.", lower_first(&fix.label)));
         }
     }

@@ -25,7 +25,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect) {
     r.take_top(20.0);
 
     let place = r.take_top(34.0);
-    if matches!(app.link, Link::Down(_)) {
+    if matches!(app.link, Link::Down { .. }) {
         ui.p.set_fade(fade);
         if ui.button(place, "Start the daemon", Look::On) {
             app.start_daemon = true;
@@ -156,7 +156,8 @@ fn state(ui: &mut Ui, app: &App, r: Rect) {
     let s = &app.status;
     let (text, live) = match &app.link {
         Link::Searching => ("Looking for the daemon".into(), false),
-        Link::Down(why) => (why.clone(), false),
+        Link::Down { orphaned: true, .. } => ("Nobody drives the fans".into(), false),
+        Link::Down { why, .. } => (why.clone(), false),
         Link::Up if s.fixed_speed.is_some() => {
             let speed = s.fixed_speed.unwrap_or(0);
             let until = match s.fixed_until {

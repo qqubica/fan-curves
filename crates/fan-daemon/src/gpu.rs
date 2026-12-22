@@ -17,7 +17,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use fan_core::backend::{ControlTruth, HwControl, HwSensor};
+use fan_core::backend::{ControlTruth, HwControl, HwSensor, SensorRole};
+use fan_core::journal::Kind;
 use fan_core::proto::{ControlInfo, SensorInfo};
 use serde::{Deserialize, Serialize};
 
@@ -107,7 +108,8 @@ trait Wire: Send {
 }
 
 struct ChildWire {
-    child: Child,
+    /// Both are there until the wire is dropped.
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
 }
@@ -131,7 +133,7 @@ impl ChildWire {
                 }
             }
         })?;
-        Ok(Self { child, stdin, lines })
+        Ok(Self { child: Some(child), stdin, lines })
     }
 }
 
@@ -152,17 +154,22 @@ impl Wire for ChildWire {
 
 impl Drop for ChildWire {
     /// Closing the pipe asks the host to give the fans back and end; one that
-    /// hangs in the driver gets no second chance.
+    /// hangs in the driver gets no second chance. Not on this thread: a
+    /// process that hangs in a driver does not even end when it is killed, and
+    /// the fans of the motherboard must not wait for that.
     fn drop(&mut self) {
         self.stdin = None;
-        for _ in 0..40 {
-            match self.child.try_wait() {
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                _ => return,
+        let Some(mut child) = self.child.take() else { return };
+        let _ = std::thread::Builder::new().name("gpu helper's end".into()).spawn(move || {
+            for _ in 0..40 {
+                match child.try_wait() {
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    _ => return,
+                }
             }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 }
 
@@ -174,6 +181,12 @@ const PATIENCE: Duration = Duration::from_secs(6);
 const READING_LIFE: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LONGEST_RETRY: Duration = Duration::from_secs(300);
+/// The same while the fans may stand at a fixed speed: the next host frees
+/// them.
+const LONGEST_RETRY_WITH_FIXED_FANS: Duration = Duration::from_secs(15);
+/// A host that answers without the GPU's temperature for so long is no use.
+/// After a driver restart NVML can go on like that for ever.
+const BLIND_LIMIT: Duration = Duration::from_secs(20);
 /// A host that ran this long was a good one.
 const GOOD_RUN: Duration = Duration::from_secs(120);
 
@@ -197,11 +210,16 @@ pub struct GpuLink {
     new_inventory: bool,
     last: Answer,
     heard: Option<Instant>,
+    /// Whether the GPU's temperature was ever read, and since when it is not.
+    has_seen: bool,
+    blind_since: Option<Instant>,
+    /// The fans may stand at a speed of ours.
+    may_be_fixed: bool,
     /// What the engine wants of each fan it has ever asked for; None = the
     /// driver's policy.
     wants: HashMap<String, Option<u32>>,
     questions: u64,
-    notes: Vec<String>,
+    notes: Vec<(Kind, String)>,
 }
 
 impl GpuLink {
@@ -224,6 +242,9 @@ impl GpuLink {
             new_inventory: false,
             last: Answer::default(),
             heard: None,
+            has_seen: false,
+            blind_since: None,
+            may_be_fixed: false,
             wants: HashMap::new(),
             questions: 0,
             notes: Vec::new(),
@@ -270,8 +291,11 @@ impl GpuLink {
             State::Up { open_question: Some((_, asked)), .. } if asked.elapsed() > PATIENCE => {
                 self.lost("the driver does not answer");
             }
+            State::Up { .. } if self.blind_since.is_some_and(|t| t.elapsed() > BLIND_LIMIT) => {
+                self.lost("it does not see the GPU any more");
+            }
             State::Up { since, .. } => {
-                if self.failures > 0 && since.elapsed() > GOOD_RUN {
+                if self.failures > 0 && since.elapsed() > GOOD_RUN && self.blind_since.is_none() {
                     self.failures = 0;
                 }
             }
@@ -298,8 +322,9 @@ impl GpuLink {
             .collect();
         // A host starts by giving every fan to the driver.
         self.last = Answer::default();
+        self.may_be_fixed = false;
         if self.failures > 0 {
-            self.notes.push("the GPU helper runs again".into());
+            self.notes.push((Kind::System, "the GPU helper runs again".into()));
         }
     }
 
@@ -307,17 +332,21 @@ impl GpuLink {
     /// never follow a temperature that nobody measures any more.
     fn lost(&mut self, why: &str) {
         if self.failures == 0 || matches!(self.state, State::Up { .. }) {
-            self.notes.push(format!("the GPU helper stopped: {why}; the driver has the GPU fans until it runs again"));
+            let fans = if self.may_be_fixed { "the GPU fans can stay at their last speed" } else { "the driver has the GPU fans" };
+            self.notes.push((Kind::Fault, format!("the GPU helper stopped: {why}; {fans} until it runs again")));
         }
-        let wait = (FIRST_RETRY * 2u32.pow(self.failures.min(10))).min(LONGEST_RETRY);
+        let longest = if self.may_be_fixed { LONGEST_RETRY_WITH_FIXED_FANS } else { LONGEST_RETRY };
+        let wait = (FIRST_RETRY * 2u32.pow(self.failures.min(10))).min(longest);
         self.failures += 1;
         self.state = State::Down { retry: Instant::now() + wait }; // drops the wire
         self.last = Answer::default();
         self.heard = None;
+        self.blind_since = None;
     }
 
     fn question(&mut self, set: Vec<(String, Option<u32>)>) {
         self.questions += 1;
+        self.may_be_fixed |= set.iter().any(|(_, percent)| percent.is_some());
         let n = self.questions;
         let line = text(&Ask { n, set });
         let State::Up { wire, open_question, .. } = &mut self.state else { return };
@@ -350,8 +379,16 @@ impl GpuLink {
                     let Ok(answer) = serde_json::from_str::<Answer>(&line) else { continue };
                     if answer.n >= n {
                         *open_question = None;
+                        self.may_be_fixed = answer.fans.values().any(|f| f.manual);
                     }
-                    self.notes.extend(answer.notes.iter().cloned());
+                    self.notes.extend(answer.notes.iter().map(|n| (Kind::Fault, n.clone())));
+                    let sees = self.sensors.iter().any(|s| s.role == SensorRole::GpuDie && answer.values.contains_key(&s.id));
+                    self.has_seen |= sees;
+                    if sees || !self.has_seen {
+                        self.blind_since = None;
+                    } else {
+                        self.blind_since.get_or_insert_with(Instant::now);
+                    }
                     self.last = answer;
                     self.heard = Some(Instant::now());
                 }
@@ -427,7 +464,7 @@ impl GpuLink {
     pub fn truth(&self, id: &str) -> Option<ControlTruth> {
         let f = self.last.fans.get(id).filter(|_| self.fresh())?;
         let percent = f.percent.map(f64::from);
-        Some(ControlTruth { ours: f.manual, command: percent, driven: percent, overwritten: f.overwritten })
+        Some(ControlTruth { ours: f.manual, command: percent, driven: percent, overwritten: f.overwritten, ..Default::default() })
     }
 
     pub fn name(&self) -> Option<&str> {
@@ -450,13 +487,42 @@ impl GpuLink {
     /// next answer tells.
     pub fn after_resume(&mut self) {
         self.heard = None;
+        self.blind_since = None;
         if let State::Up { open_question: Some((_, asked)), .. } = &mut self.state {
             *asked = Instant::now();
         }
     }
 
-    pub fn take_notes(&mut self) -> Vec<String> {
+    pub fn take_notes(&mut self) -> Vec<(Kind, String)> {
         std::mem::take(&mut self.notes)
+    }
+
+    /// The program ends: wait until the driver has its fans. Returns whether
+    /// it has them.
+    pub fn end(&mut self, patience: Duration) -> bool {
+        let until = Instant::now() + patience;
+        self.wants.values_mut().for_each(|want| *want = None);
+        if let State::Down { retry } = &mut self.state {
+            if !self.may_be_fixed {
+                return true;
+            }
+            // A host starts by giving every fan to the driver.
+            *retry = Instant::now();
+        }
+        loop {
+            self.keep_alive(Duration::from_millis(50));
+            self.commit();
+            match self.state {
+                State::Absent => return true,
+                State::Up { open_question: None, .. } if self.wants.keys().all(|id| self.agrees(id, None)) => return true,
+                State::Up { .. } => self.hear(ANSWER_WAIT),
+                State::Down { .. } | State::Starting { .. } => {}
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            if Instant::now() >= until {
+                return false;
+            }
+        }
     }
 }
 
@@ -476,6 +542,7 @@ mod tests {
         fan: FanState,
         dead: bool,
         silent: bool,
+        blind: bool,
         starts: u32,
         sets: u32,
     }
@@ -499,9 +566,10 @@ mod tests {
                 gpu.sets += 1;
                 gpu.fan = FanState { manual: percent.is_some(), percent, ..gpu.fan };
             }
+            let core = (!gpu.blind).then(|| (CORE.to_string(), 47.0));
             let answer = Answer {
                 n: ask.n,
-                values: [(CORE.to_string(), 47.0), ("/nvidiagpu/0/fan/0".to_string(), 1400.0)].into(),
+                values: core.into_iter().chain([("/nvidiagpu/0/fan/0".to_string(), 1400.0)]).collect(),
                 fans: [(FAN.to_string(), gpu.fan)].into(),
                 ..Default::default()
             };
@@ -524,10 +592,10 @@ mod tests {
         let link = GpuLink::with(Box::new(move || {
             let mut gpu = theirs.lock().unwrap();
             gpu.starts += 1;
-            gpu.fan = FanState::default(); // a host resets the fans first
             if gpu.dead {
                 return Err(io::Error::other("no driver"));
             }
+            gpu.fan = FanState::default(); // a host resets the fans first
             let hello = Hello {
                 name: "RTX 5080".into(),
                 sensors: vec![SensorInfo {
@@ -604,7 +672,8 @@ mod tests {
         tick(&mut l, 40.0);
         assert_eq!(l.read_value(CORE), None, "nobody measures it any more");
         assert!(!l.holds(FAN));
-        assert_eq!(l.take_notes().len(), 1);
+        let notes = l.take_notes();
+        assert!(notes.len() == 1 && notes[0].1.contains("stay at their last speed"), "{notes:?}");
         assert!(!l.controls().is_empty(), "the inventory stays");
         // The driver is back; the link tries again after its wait.
         gpu.lock().unwrap().dead = false;
@@ -616,7 +685,39 @@ mod tests {
         }
         assert!(l.holds(FAN), "and the speed is set again");
         assert_eq!(gpu.lock().unwrap().starts, 2);
-        assert!(l.take_notes().iter().any(|n| n.contains("runs again")));
+        assert!(l.take_notes().iter().any(|n| n.0 == Kind::System && n.1.contains("runs again")));
+    }
+
+    #[test]
+    fn a_host_that_sees_no_gpu_any_more_is_replaced() {
+        let (mut l, gpu) = link();
+        l.wait_until_up(Duration::from_secs(1));
+        tick(&mut l, 0.0);
+        gpu.lock().unwrap().blind = true;
+        tick(&mut l, 0.0);
+        assert!(matches!(l.state, State::Up { .. }), "one missing value is no reason");
+        l.blind_since = Some(Instant::now() - BLIND_LIMIT * 2);
+        tick(&mut l, 0.0);
+        assert!(matches!(l.state, State::Down { .. }));
+        assert!(l.take_notes()[0].1.contains("the driver has the GPU fans"));
+    }
+
+    /// The host died and left the fan at 40 %. Nobody else would free it.
+    #[test]
+    fn the_end_waits_until_the_driver_has_its_fans() {
+        let (mut l, gpu) = link();
+        l.wait_until_up(Duration::from_secs(1));
+        tick(&mut l, 40.0);
+        assert!(l.end(Duration::from_secs(1)));
+        assert!(!gpu.lock().unwrap().fan.manual);
+        tick(&mut l, 40.0);
+        gpu.lock().unwrap().dead = true;
+        tick(&mut l, 40.0);
+        assert!(gpu.lock().unwrap().fan.manual && matches!(l.state, State::Down { .. }));
+        assert!(!l.end(Duration::from_millis(100)), "no host starts, and it says so");
+        gpu.lock().unwrap().dead = false;
+        assert!(l.end(Duration::from_secs(5)));
+        assert!(!gpu.lock().unwrap().fan.manual);
     }
 
     #[test]
@@ -630,6 +731,6 @@ mod tests {
         *asked = Instant::now() - PATIENCE * 2;
         tick(&mut l, 40.0);
         assert!(matches!(l.state, State::Down { .. }));
-        assert!(l.take_notes()[0].contains("does not answer"));
+        assert!(l.take_notes()[0].1.contains("does not answer"));
     }
 }

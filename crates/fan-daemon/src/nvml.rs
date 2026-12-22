@@ -124,6 +124,8 @@ struct Gpu {
     temperatures: Vec<TemperatureSensor>,
     min_percent: u32,
     fans: Vec<Fan>,
+    /// Said that its temperature cannot be read.
+    told_blind: bool,
 }
 
 #[derive(Default)]
@@ -131,6 +133,11 @@ struct Fan {
     writable: bool,
     /// What this program set; None = the driver's own policy.
     manual: Option<u32>,
+    /// The driver must get it back: a speed was written, or a write failed
+    /// half way.
+    owed: bool,
+    /// Said that the driver does not take it back.
+    told_stubborn: bool,
     overwritten: u32,
     /// After a failed write, or while the core cannot be read.
     refused_until: Option<Instant>,
@@ -229,6 +236,7 @@ impl Nvml {
                     temperatures,
                     min_percent: min,
                     fans: (0..fans.min(16)).map(|_| Fan { writable, ..Default::default() }).collect(),
+                    told_blind: false,
                 });
             }
             if me.gpus.is_empty() {
@@ -311,9 +319,12 @@ impl Nvml {
     fn reset(&mut self, gpu: usize, fan: usize) {
         let Some(reset) = self.api.reset_fan else { return };
         let code = unsafe { reset(self.gpus[gpu].handle, fan as u32) };
+        let f = &mut self.gpus[gpu].fans[fan];
+        f.owed = code != 0;
         if code == 0 {
-            self.gpus[gpu].fans[fan].manual = None;
-        } else {
+            f.manual = None;
+            f.told_stubborn = false;
+        } else if !std::mem::replace(&mut f.told_stubborn, true) {
             self.notes.push(format!("GPU fan {}: the driver does not take it back (NVML code {code})", fan + 1));
         }
     }
@@ -344,6 +355,7 @@ impl Nvml {
             return;
         }
         let Some(set) = self.api.set_fan else { return };
+        self.gpus[gpu].fans[fan].owed = true;
         let code = unsafe { set(self.gpus[gpu].handle, fan as u32, percent.min(100)) };
         if code == 0 {
             self.gpus[gpu].fans[fan].manual = Some(percent);
@@ -351,6 +363,7 @@ impl Nvml {
         } else {
             self.notes.push(format!("GPU fan {}: the driver refuses {percent}% (NVML code {code}); it has the fan for a minute", fan + 1));
             self.gpus[gpu].fans[fan].refused_until = Some(now + RETRY);
+            self.gpus[gpu].fans[fan].manual = None;
             // The driver may have changed the mode before it failed.
             self.reset(gpu, fan);
         }
@@ -372,6 +385,7 @@ impl Nvml {
                 }
             }
             let blind = !out.values.contains_key(&format!("/nvidiagpu/{i}/temperature/{}", CORE.id));
+            self.gpus[i].told_blind &= blind;
             for f in 0..self.gpus[i].fans.len() {
                 if let Some(rpm) = self.api.fan_rpm {
                     const VERSION: u32 = std::mem::size_of::<FanSpeedInfo>() as u32 | (1 << 24);
@@ -386,14 +400,20 @@ impl Nvml {
                 let policy = self.is_manual(device, f);
                 let ours = self.gpus[i].fans[f].manual.is_some();
                 if ours && blind {
-                    self.notes.push(format!("GPU fan {}: the GPU's temperature cannot be read; the driver has the fan", f + 1));
+                    if !std::mem::replace(&mut self.gpus[i].told_blind, true) {
+                        self.notes.push("the GPU's temperature cannot be read; its driver has the fans".into());
+                    }
                     self.gpus[i].fans[f].refused_until = Some(Instant::now() + Duration::from_secs(5));
+                    self.gpus[i].fans[f].manual = None;
                     self.reset(i, f);
                 } else if ours && policy == Some(false) {
                     // A driver reset takes the fan back without a word.
                     let fan = &mut self.gpus[i].fans[f];
                     fan.manual = None;
+                    fan.owed = false;
                     fan.overwritten += 1;
+                } else if !ours && self.gpus[i].fans[f].owed {
+                    self.reset(i, f); // it did not work the last time
                 }
                 let fan = &self.gpus[i].fans[f];
                 out.fans.insert(
@@ -411,7 +431,7 @@ impl Drop for Nvml {
     fn drop(&mut self) {
         for gpu in 0..self.gpus.len() {
             for fan in 0..self.gpus[gpu].fans.len() {
-                if self.gpus[gpu].fans[fan].manual.is_some() {
+                if self.gpus[gpu].fans[fan].owed {
                     self.reset(gpu, fan);
                 }
             }

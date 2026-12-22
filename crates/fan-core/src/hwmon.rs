@@ -203,7 +203,7 @@ impl HardwareBackend for HwmonBackend {
     fn control_truth(&self, control_id: &str) -> Option<ControlTruth> {
         let duty = read_trim(self.pwm_paths.get(control_id)?)?.parse::<f64>().ok()? / 2.55;
         let ours = self.saved_enable.contains_key(control_id);
-        Some(ControlTruth { ours, command: ours.then_some(duty), driven: Some(duty), overwritten: 0 })
+        Some(ControlTruth { ours, command: ours.then_some(duty), driven: Some(duty), ..Default::default() })
     }
 
     fn cpu_clock_ghz(&self) -> Option<f64> {

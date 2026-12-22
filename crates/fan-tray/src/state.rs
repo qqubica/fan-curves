@@ -29,9 +29,16 @@ pub struct Shown {
 /// Windows takes 127 characters and cuts the rest off in the middle of a word.
 const TIP_UNITS: usize = 127;
 
-pub fn describe(status: Option<&Status>) -> Shown {
+/// `orphaned` counts only without a status: then nobody drives the fans, and
+/// the BIOS has not got them either.
+pub fn describe(status: Option<&Status>, orphaned: bool) -> Shown {
     let Some(s) = status else {
-        return Shown { tip: "Fan Curves: the daemon is not running.\nThe BIOS has the fans.".into(), ..Shown::default() };
+        let (mood, fans) = if orphaned {
+            (Mood::Alarm, "Nobody drives the fans: they stay at their last speed.")
+        } else {
+            (Mood::Off, "The BIOS has the fans.")
+        };
+        return Shown { mood, tip: format!("Fan Curves: the daemon is not running.\n{fans}"), ..Shown::default() };
     };
     let mut lines = Vec::new();
     if s.fans_stopped {
@@ -85,6 +92,15 @@ pub fn describe(status: Option<&Status>) -> Shown {
 const AWAY_SECONDS: f64 = 20.0;
 /// The same thing is said once in this time.
 const AGAIN_SECONDS: f64 = 86_400.0;
+/// How often to start a daemon that left the fans alone.
+const START_SECONDS: f64 = 60.0;
+
+/// What to do about a daemon that does not answer.
+#[derive(Debug, Default, PartialEq)]
+pub struct Missed {
+    pub say: Option<String>,
+    pub start: bool,
+}
 
 /// Decides what is worth interrupting somebody for: a fault, and nothing else.
 #[derive(Default)]
@@ -93,6 +109,7 @@ pub struct Watch {
     pub seen: Option<u64>,
     told: HashMap<String, f64>,
     away_since: Option<f64>,
+    started: Option<f64>,
 }
 
 impl Watch {
@@ -117,24 +134,41 @@ impl Watch {
         out
     }
 
-    /// The daemon does not answer.
-    pub fn missed(&mut self, now: f64) -> Option<String> {
-        self.seen?; // it never ran while this did
+    /// The daemon does not answer. `orphaned`: it left the fans at their last
+    /// speed.
+    pub fn missed(&mut self, now: f64, orphaned: bool) -> Missed {
         let since = *self.away_since.get_or_insert(now);
         if now - since < AWAY_SECONDS {
-            return None;
+            return Missed::default();
         }
-        self.seen = None; // said once, until it is back
-        self.away_since = None;
-        Some("The daemon has stopped, and the BIOS has the fans. A click opens the window, which can start it.".into())
+        // Everything behind it has failed (somebody ended all its processes).
+        // A daemon that was ended in good order left no fans behind and stays
+        // ended.
+        let start = orphaned && self.started.is_none_or(|t| now - t >= START_SECONDS);
+        if start {
+            self.started = Some(now);
+        }
+        // Said once, until it is back; and never when it did not run while
+        // this did.
+        let ran = self.seen.take().is_some();
+        let say = if start && ran {
+            Some("The daemon is gone and has left the fans at their last speed. It starts again now.".into())
+        } else if ran {
+            Some("The daemon has stopped, and the BIOS has the fans. A click opens the window, which can start it.".into())
+        } else {
+            None
+        };
+        Missed { say, start }
     }
 
+    /// The same thing with other numbers is still the same thing.
     fn once(&mut self, text: String, now: f64) -> Option<String> {
         self.told.retain(|_, at| now - *at < AGAIN_SECONDS);
-        if self.told.contains_key(&text) {
+        let what: String = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+        if self.told.contains_key(&what) {
             return None;
         }
-        self.told.insert(text.clone(), now);
+        self.told.insert(what, now);
         Some(text)
     }
 }
@@ -178,6 +212,7 @@ mod tests {
             target_percent: 20.0,
             output_percent: 20.0,
             applied: true,
+            in_charge: true,
             reason: OutputReason::None,
             reason_level: 0.0,
             reason_seconds: 0.0,
@@ -194,15 +229,17 @@ mod tests {
     fn the_tip_has_a_line_for_each_channel() {
         let mut s = Status { ok: true, applying: true, ..Default::default() };
         s.channels = vec![channel("CPU cooler", 49.2, false), channel("Case fans", f64::NAN, true)];
-        let d = describe(Some(&s));
+        let d = describe(Some(&s), false);
         assert_eq!(d.tip, "CPU cooler  49°  20%\nCase fans  –  20%, a fan stands still");
         assert_eq!(d.mood, Mood::Alarm);
         s.applying = false;
         s.channels = (0..12).map(|i| channel(&format!("Channel {i}"), 40.0, false)).collect();
-        let d = describe(Some(&s));
+        let d = describe(Some(&s), false);
         assert!(d.tip.starts_with("Paused") && d.tip.encode_utf16().count() <= TIP_UNITS && d.tip.ends_with('%'), "{}", d.tip);
         assert_eq!((d.mood, d.up), (Mood::Off, true));
-        assert!(!describe(None).up);
+        assert!(!describe(None, false).up && describe(None, false).tip.ends_with("The BIOS has the fans."));
+        let alone = describe(None, true);
+        assert!(alone.mood == Mood::Alarm && !alone.tip.contains("BIOS") && alone.tip.encode_utf16().count() <= TIP_UNITS);
     }
 
     #[test]
@@ -213,20 +250,38 @@ mod tests {
         let start = (12, event(Kind::Start, "started"));
         assert_eq!(w.news(&[fault.clone(), start], 0.0).len(), 1);
         assert_eq!(w.seen, Some(12));
-        assert!(w.news(std::slice::from_ref(&fault), 3600.0).is_empty());
+        for hour in 1..24 {
+            assert!(w.news(std::slice::from_ref(&fault), 3600.0 * f64::from(hour)).is_empty());
+        }
         assert_eq!(w.news(&[fault], 90_000.0), ["Case fans: System Fan #1 does not turn at 20%"]);
+        // The heat guard on a day of heavy work.
+        let hot = |n: u64, t: u32| (n, event(Kind::Guard, &format!("heat guard on: the CPU stays hot at {t}°")));
+        assert_eq!(w.news(&[hot(13, 91), hot(14, 93), hot(15, 95)], 90_001.0).len(), 1);
     }
 
     #[test]
     fn a_daemon_that_stays_away_is_worth_one_word() {
         let mut w = Watch::default();
-        assert_eq!(w.missed(0.0), None, "it was never there");
+        let nothing = Missed::default;
+        assert_eq!((w.missed(0.0, false), w.missed(50.0, false)), (nothing(), nothing()), "it was never there");
         w.met(5);
-        assert_eq!(w.missed(100.0), None);
+        assert_eq!(w.missed(100.0, false), nothing());
         w.met(3); // a crash and a restart: that is what the guardian is for
-        assert_eq!((w.seen, w.missed(200.0)), (Some(3), None));
-        assert!(w.missed(230.0).is_some());
-        assert_eq!(w.missed(260.0), None);
+        assert_eq!((w.seen, w.missed(200.0, false)), (Some(3), nothing()));
+        let m = w.missed(230.0, false);
+        assert!(m.say.unwrap().contains("the BIOS has the fans") && !m.start, "ended in good order, it stays ended");
+        assert_eq!(w.missed(260.0, false), nothing());
+    }
+
+    #[test]
+    fn a_daemon_that_left_the_fans_alone_is_started_again() {
+        let mut w = Watch::default();
+        w.met(5);
+        assert_eq!(w.missed(100.0, true), Missed::default(), "its guardian comes first");
+        let m = w.missed(121.0, true);
+        assert!(m.start && m.say.unwrap().contains("starts again"));
+        assert_eq!(w.missed(130.0, true), Missed::default());
+        assert_eq!(w.missed(190.0, true), Missed { say: None, start: true }, "and again, without a word");
     }
 
     #[test]

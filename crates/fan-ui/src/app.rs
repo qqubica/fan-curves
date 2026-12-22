@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use fan_core::insight::Finding;
+use fan_core::insight::{Finding, Fix};
 use fan_core::journal::Event;
 use fan_core::proto::{Ack, Inventory, ProfileReply, Recent, Request, Status};
 use fan_core::store::Series;
@@ -18,11 +18,12 @@ pub enum News {
     Inventory(Box<Inventory>),
     Profile(Box<ProfileReply>),
     Recent(Box<Recent>),
-    Journal(Vec<(u64, Event)>),
+    /// New entries, or `all` that the daemon remembers.
+    Journal { events: Vec<(u64, Event)>, all: bool },
     /// The answer to a command.
     Ack(Box<Request>, Ack),
     /// The daemon cannot be reached, and why.
-    Down(String),
+    Down { why: String, orphaned: bool },
     /// Something that the person asked for did not work.
     Trouble(String),
     // From the worker.
@@ -44,7 +45,7 @@ pub enum Tab {
 pub enum Link {
     Searching,
     Up,
-    Down(String),
+    Down { why: String, orphaned: bool },
 }
 
 /// The stretch of time that the history shows.
@@ -73,6 +74,8 @@ pub struct App {
     pub inventory: Inventory,
     /// The settings as the daemon has them, or will in a moment.
     pub profile: Profile,
+    /// The settings that the daemon has confirmed.
+    in_force: Profile,
     /// The settings under the hand, while it drags something.
     pub draft: Option<Profile>,
     /// The settings before the last change, for a while: the preview then
@@ -99,6 +102,8 @@ pub struct App {
     month_asked: Option<(usize, f64)>,
     pub preview: Option<Answer>,
     preview_at: f64,
+    /// Counts how often the history was deleted.
+    era: u32,
     pub findings: Option<Vec<Finding>>,
     checkup_at: f64,
     pub journal: Vec<(u64, Event)>,
@@ -119,6 +124,10 @@ pub struct App {
     pub jobs: Vec<Job>,
 }
 
+fn same(a: &Profile, b: &Profile) -> bool {
+    a.name == b.name && a.changes_from(b).is_empty()
+}
+
 /// So long the preview compares with the settings before a change.
 const COMPARE_SECONDS: f64 = 45.0;
 const LOOK_AGAIN_SECONDS: f64 = 900.0;
@@ -130,6 +139,7 @@ impl App {
             status: Status::default(),
             inventory: Inventory::default(),
             profile: Profile::default(),
+            in_force: Profile::default(),
             draft: None,
             before: None,
             revision: None,
@@ -147,6 +157,7 @@ impl App {
             month_asked: None,
             preview: None,
             preview_at: 0.0,
+            era: 0,
             findings: None,
             checkup_at: 0.0,
             journal: Vec::new(),
@@ -252,15 +263,21 @@ impl App {
             News::Profile(p) if self.unconfirmed > 0 => self.late = Some(p),
             News::Profile(p) => self.take_profile(*p),
             News::Recent(r) => self.jobs.push(Job::Day { dir: self.dir(), recent: *r }),
-            News::Journal(events) => {
+            News::Journal { events, all } => {
+                if all {
+                    self.journal.clear(); // after a new connection
+                }
                 self.journal.extend(events);
                 let extra = self.journal.len().saturating_sub(400);
                 self.journal.drain(..extra);
             }
             News::Ack(request, ack) => self.answered(&request, ack),
-            News::Down(why) => {
-                self.link = Link::Down(why);
-                self.status.ok = false;
+            News::Down { why, orphaned } => {
+                self.link = Link::Down { why, orphaned };
+                // No old number may look like a live one.
+                self.status = Status::default();
+                self.inventory.sensors.iter_mut().for_each(|s| s.value = None);
+                self.inventory.controls.iter_mut().for_each(|c| c.rpm = None);
                 self.unanswered = 0;
                 self.revision = None; // the next daemon counts from the start
                 self.unconfirmed = 0;
@@ -273,16 +290,21 @@ impl App {
                 self.history.fine = s;
             }
             News::Month(m) => self.history.coarse = Some(m),
+            News::Preview(p) if p.era != self.era => {}
             News::Preview(p) => self.preview = Some(p),
             News::Checkup(f) => self.findings = Some(f),
         }
     }
 
     fn take_profile(&mut self, p: ProfileReply) {
-        // Our own changes come back as news too, and those are known.
-        if self.revision.replace(p.revision) == Some(p.revision) {
+        // Our own changes come back as news too, and those are known. So is
+        // everything older: with two quick edits the news of the first can
+        // arrive after the answer to the second.
+        if self.revision.is_some_and(|known| p.revision <= known) {
             return;
         }
+        self.revision = Some(p.revision);
+        self.in_force = p.profile.clone();
         let first = self.profile.channels.is_empty();
         if !first && !p.profile.changes_from(&self.profile).is_empty() {
             // Somebody else changed it: old steps back lead nowhere.
@@ -314,13 +336,11 @@ impl App {
                     self.status.fans_stopped = o.fans_stopped;
                 }
             }
-            Request::UpdateProfile { .. } => {
-                if !ack.ok {
-                    // What is shown must be what is in force.
-                    if let Some(old) = self.undo.pop() {
-                        self.profile = old;
-                        self.look_again();
-                    }
+            Request::UpdateProfile { profile } => {
+                if ack.ok {
+                    self.in_force = (**profile).clone();
+                } else {
+                    self.take_back(profile);
                 }
                 self.revision = self.revision.max(ack.revision);
                 self.unconfirmed = self.unconfirmed.saturating_sub(1);
@@ -339,11 +359,36 @@ impl App {
                 self.history = History::default();
                 self.month_asked = None;
                 self.preview = None;
+                self.era += 1;
                 self.look_again();
                 self.say("The history is empty now.".into());
             }
             _ => {}
         }
+    }
+
+    /// The daemon did not take an edit: back to what is in force, with the
+    /// steps of undo and redo as they were before.
+    fn take_back(&mut self, asked: &Profile) {
+        let in_force = |p: &Profile| same(p, &self.in_force);
+        if self.redo.last().is_some_and(in_force) {
+            // It was an undo.
+            self.redo.pop();
+            self.undo.push(asked.clone());
+        } else if let Some(i) = self.undo.iter().rposition(in_force) {
+            self.undo.truncate(i);
+        }
+        self.profile = self.in_force.clone();
+        self.before = None;
+        self.look_again();
+    }
+
+    /// The hand that held a change is gone.
+    pub fn drop_draft(&mut self) {
+        if self.draft.take().is_some() {
+            self.preview_at = 0.0;
+        }
+        self.grip = None;
     }
 
     fn dir(&self) -> PathBuf {
@@ -381,6 +426,7 @@ impl App {
                 settled,
                 changed,
                 inventory: self.inventory.clone(),
+                era: self.era,
             })));
         }
         if self.draft.is_none() && self.now - self.checkup_at > LOOK_AGAIN_SECONDS {
@@ -442,7 +488,7 @@ impl App {
     }
 
     fn adopt(&mut self, next: Profile) {
-        if next.changes_from(&self.profile).is_empty() && next.name == self.profile.name {
+        if same(&next, &self.profile) {
             self.preview_at = 0.0; // the hand came back to where it was
             return;
         }
@@ -483,9 +529,9 @@ impl App {
         self.adopt(next);
     }
 
-    /// Take a whole profile that a finding of the checkup offers.
-    pub fn accept(&mut self, fix: Profile) {
-        self.adopt(fix);
+    /// Do what a finding of the checkup offers.
+    pub fn accept(&mut self, fix: &Fix) {
+        self.edit(true, |p| (fix.change)(p));
     }
 
     /// A command for all fans. The window shows it at once; one replaces the
@@ -704,26 +750,70 @@ mod tests {
         assert!(!a.status.fans_stopped && a.hint.is_some());
     }
 
+    fn echo(revision: u64, profile: &Profile) -> News {
+        News::Profile(Box::new(ProfileReply { ok: true, read_only: false, revision, profile: profile.clone() }))
+    }
+
+    /// The daemon's answer to an edit; no revision = it refused.
+    fn answer(profile: &Profile, revision: Option<u64>) -> News {
+        let r = Request::UpdateProfile { profile: Box::new(profile.clone()) };
+        News::Ack(Box::new(r), if revision.is_some() { Ack { revision, ..Ack::done() } } else { Ack::failed("no") })
+    }
+
     #[test]
     fn two_quick_changes_are_not_undone_by_the_echo_of_the_first() {
+        // The news of an edit and the answer to it come over two connections,
+        // so any order can happen.
+        for order in [[0, 1, 2, 3], [0, 2, 1, 3], [0, 2, 3, 1], [2, 0, 1, 3], [1, 0, 2, 3], [1, 0, 3, 2]] {
+            let mut a = app();
+            a.edit_channel(true, |ch| ch.hysteresis_c = 3.0);
+            a.edit_channel(true, |ch| ch.hysteresis_c = 4.0);
+            let both = sent(&mut a);
+            for i in order {
+                a.hear(match i {
+                    0 => answer(&both[0], Some(2)),
+                    1 => echo(2, &both[0]),
+                    2 => answer(&both[1], Some(3)),
+                    _ => echo(3, &both[1]),
+                });
+                assert_eq!(a.profile.channels[0].hysteresis_c, 4.0, "{order:?} at {i}");
+            }
+            assert!(a.can_undo().0, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_change_is_taken_back_and_undo_still_knows_the_way() {
+        let value = |a: &App| a.profile.channels[0].hysteresis_c;
         let mut a = app();
         a.edit_channel(true, |ch| ch.hysteresis_c = 3.0);
+        let taken = sent(&mut a).remove(0);
+        a.hear(answer(&taken, Some(2)));
         a.edit_channel(true, |ch| ch.hysteresis_c = 4.0);
-        let both = sent(&mut a);
-        let echo = |revision, profile: &Profile| {
-            News::Profile(Box::new(ProfileReply { ok: true, read_only: false, revision, profile: profile.clone() }))
-        };
-        let ack = |revision| {
-            let r = Request::UpdateProfile { profile: Box::default() };
-            News::Ack(Box::new(r), Ack { revision: Some(revision), ..Ack::done() })
-        };
-        a.hear(echo(2, &both[0]));
-        a.hear(ack(2));
-        assert_eq!(a.profile.channels[0].hysteresis_c, 4.0);
-        a.hear(echo(3, &both[1]));
-        a.hear(ack(3));
-        assert_eq!(a.profile.channels[0].hysteresis_c, 4.0);
-        assert!(a.can_undo().0);
+        let refused = sent(&mut a).remove(0);
+        a.hear(answer(&refused, None));
+        assert_eq!((value(&a), a.can_undo()), (3.0, (true, false)));
+        // An undo that is refused leaves everything as it was.
+        a.undo();
+        let back = sent(&mut a).remove(0);
+        assert_eq!(value(&a), 1.5);
+        a.hear(answer(&back, None));
+        assert_eq!((value(&a), a.can_undo()), (3.0, (true, false)));
+        a.undo();
+        assert_eq!(value(&a), 1.5);
+    }
+
+    #[test]
+    fn a_daemon_that_is_gone_leaves_no_numbers_and_no_double_journal() {
+        let mut a = app();
+        let event = |n| (n, Event { t: 1.0, kind: fan_core::journal::Kind::Stop, channel: None, text: "x".into() });
+        a.hear(News::Journal { events: vec![event(1), event(2)], all: true });
+        a.hear(News::Journal { events: vec![event(3)], all: false });
+        a.hear(News::Down { why: "gone".into(), orphaned: false });
+        assert!(a.state().is_none() && a.inventory.sensors.iter().all(|s| s.value.is_none()));
+        assert_eq!(a.journal.len(), 3, "what happened stays");
+        a.hear(News::Journal { events: vec![event(1), event(2), event(3), event(4)], all: true });
+        assert_eq!(a.journal.len(), 4);
     }
 
     #[test]

@@ -1,7 +1,11 @@
 //! Abstraction over the machine, so the engine runs identically on real
 //! hardware and in simulation.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+
+use crate::journal::Kind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,8 +77,12 @@ pub struct ControlTruth {
     pub ours: bool,
     /// The command the device holds, in percent.
     pub command: Option<f64>,
-    /// The duty the device puts out, in percent.
+    /// The duty the device puts out, in percent; None where it never put out
+    /// anything (a header without a fan).
     pub driven: Option<f64>,
+    /// The output has not followed the command for a while: the device took
+    /// the command and does something else.
+    pub astray: bool,
     /// How often something else overwrote our command since the start.
     pub overwritten: u32,
 }
@@ -118,8 +126,13 @@ pub trait HardwareBackend {
     /// The machine woke from sleep: the device may have lost its set-up.
     fn after_resume(&mut self) {}
 
-    /// Problems worth a line in the journal since the last call.
-    fn take_notes(&mut self) -> Vec<String> { Vec::new() }
+    /// What is worth a line in the journal since the last call.
+    fn take_notes(&mut self) -> Vec<(Kind, String)> { Vec::new() }
+
+    /// The program ends. Called after the last release: wait until the device
+    /// has everything back, for this long at most. Returns the names of what
+    /// is still at our last speed then.
+    fn end(&mut self, _patience: Duration) -> Vec<String> { Vec::new() }
 
     /// Effective CPU clock in GHz at the last update: the average over all
     /// cores of the speed they really run at, boost included (what Task

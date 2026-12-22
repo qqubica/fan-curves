@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use fan_core::client::{start_daemon, Client};
+use fan_core::client::{fans_are_orphaned, start_daemon, Client};
 use fan_core::proto::{Ack, JournalReply, Request, Status};
 use fan_core::FixedUntil;
 use windows_sys::core::w;
@@ -34,6 +34,9 @@ const LEAVE: usize = 6;
 
 /// Slow on purpose: nobody looks at a tooltip every second.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
+/// The timer for an icon that the taskbar did not take yet.
+const AGAIN: usize = 1;
+const AGAIN_MS: u32 = 3000;
 const FULL_SECONDS: f64 = 900.0;
 
 struct State {
@@ -98,8 +101,7 @@ pub fn run() {
         }
         let window = hwnd as isize;
         std::thread::spawn(move || watch(window));
-        // At logon this can run before the taskbar does; it says so later.
-        show_icon(hwnd, NIM_ADD);
+        show_icon(hwnd);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -121,11 +123,18 @@ fn watch(window: isize) {
         let now = unix_now();
         let mut say = Vec::new();
         let status = look(&mut line, &mut watch, &mut say, now);
+        let orphaned = status.is_none() && fans_are_orphaned();
         if status.is_none() {
             line = None;
-            say.extend(watch.missed(now));
+            let missed = watch.missed(now, orphaned);
+            say.extend(missed.say);
+            if missed.start {
+                if let Err(e) = start_daemon() {
+                    say.push(format!("The daemon does not start: {e}"));
+                }
+            }
         }
-        let shown = describe(status.as_ref());
+        let shown = describe(status.as_ref(), orphaned);
         let mut s = state();
         if s.shown != shown || !say.is_empty() {
             s.shown = shown;
@@ -225,8 +234,10 @@ unsafe fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     d
 }
 
-/// Put the icon there, or bring it up to date.
-unsafe fn show_icon(hwnd: HWND, how: NOTIFY_ICON_MESSAGE) {
+/// Bring the icon up to date, or put it there. It is not there at logon, when
+/// this can run before the taskbar does, and after a crash of Explorer. While
+/// the taskbar does not take it, a timer tries again.
+unsafe fn show_icon(hwnd: HWND) {
     unsafe {
         let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
         let mut s = state();
@@ -243,10 +254,13 @@ unsafe fn show_icon(hwnd: HWND, how: NOTIFY_ICON_MESSAGE) {
         d.hIcon = s.icon;
         put(&mut d.szTip, &s.shown.tip);
         drop(s);
-        Shell_NotifyIconW(how, &d);
-        if how == NIM_ADD {
-            d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &d);
+        if Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
+            if Shell_NotifyIconW(NIM_ADD, &d) != 0 {
+                d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                Shell_NotifyIconW(NIM_SETVERSION, &d);
+            } else {
+                SetTimer(hwnd, AGAIN, AGAIN_MS, None);
+            }
         }
         if new && !old.is_null() {
             DestroyIcon(old);
@@ -272,7 +286,7 @@ fn ask(hwnd: HWND, request: Request) {
             c.ask::<Ack>(&request)?;
             c.ask::<Status>(&Request::Status { after: None })
         });
-        state().shown = describe(answer.as_ref().ok());
+        state().shown = describe(answer.as_ref().ok(), answer.is_err() && fans_are_orphaned());
         unsafe { PostMessageW(hwnd as HWND, WM_NEWS, 0, 0) };
     });
 }
@@ -347,14 +361,19 @@ unsafe extern "system" fn on_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 0
             }
             WM_NEWS => {
-                show_icon(hwnd, NIM_MODIFY);
+                show_icon(hwnd);
                 let waiting = std::mem::take(&mut state().say);
                 waiting.iter().for_each(|text| say(hwnd, text));
                 0
             }
             // Another scaling needs another size.
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
-                show_icon(hwnd, NIM_MODIFY);
+                show_icon(hwnd);
+                0
+            }
+            WM_TIMER => {
+                KillTimer(hwnd, AGAIN);
+                show_icon(hwnd);
                 0
             }
             WM_DESTROY => {
@@ -363,7 +382,7 @@ unsafe extern "system" fn on_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 0
             }
             m if m == created => {
-                show_icon(hwnd, NIM_ADD);
+                show_icon(hwnd);
                 0
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),

@@ -130,8 +130,7 @@ fn stats(ui: &mut Ui, app: &App, mut r: Rect) {
         ui.p.paragraph(r.inset(0.0, 8.0), "What these settings would have done in the last days shows here once an hour is recorded.", TEXT, QUIET);
         return;
     }
-    let days = a.hours / 24.0;
-    let title = if days >= 1.5 { format!("Last {} days", number(days.round())) } else { format!("Last {} hours", number(a.hours.round())) };
+    let title = if a.days >= 1.5 { format!("Last {} days", number(a.days.round())) } else { format!("Last {} hours", number(a.hours.round())) };
     let mut head = r.take_left(128.0);
     let settled = app.compared_with().is_none() || a.changed.is_none();
     ui.p.text(head.take_top(22.0), &title, NAME, STRONG, Align::Left);
@@ -146,6 +145,7 @@ fn stats(ui: &mut Ui, app: &App, mut r: Rect) {
         ("highest average", |s| s.peak_c, "°", "The highest value of the averaged temperature, which the curve follows."),
     ];
     let w = r.w / cells.len() as f32;
+    let guess = if a.measured { "" } else { "~" };
     for (name, read, unit, tip) in cells {
         let mut cell = r.take_left(w);
         let whole = cell;
@@ -160,13 +160,14 @@ fn stats(ui: &mut Ui, app: &App, mut r: Rect) {
             let (x, y) = (arrow.x + 7.0, arrow.mid_y());
             ui.p.line(pt(x, y), pt(x + 9.0, y), 1.2, QUIET, Dash::Solid);
             ui.p.polyline(&[pt(x + 6.0, y - 3.0), pt(x + 9.0, y), pt(x + 6.0, y + 3.0)], 1.2, QUIET, Dash::Solid);
-            ui.p.text(line, &show(is), NUMBER, STRONG, Align::Left);
+            ui.p.text(line, &format!("{guess}{}", show(is)), NUMBER, STRONG, Align::Left);
         } else {
             ui.p.text(line, &show(was), NUMBER, STRONG, Align::Left);
         }
         // 1 start a day
         let one = name.strip_prefix("starts").filter(|_| show(is.unwrap_or(was)) == "1").map(|rest| format!("start{rest}"));
         ui.p.text(cell.take_top(20.0), one.as_deref().unwrap_or(name), SMALL, QUIET, Align::Left);
-        ui.tip(id(("stat", name)), whole, tip);
+        let rough = " With the changed settings this is a rough guess: the record does not tell how well these fans cool.";
+        ui.tip(id(("stat", name)), whole, &format!("{tip}{}", if changed.is_some() && !a.measured { rough } else { "" }));
     }
 }

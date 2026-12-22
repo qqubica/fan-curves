@@ -20,8 +20,12 @@ pub struct StopProbe {
     /// No trial starts while any recent sample is above this; a running trial
     /// crossing it resumes at once (a channel this hot should never lose its fan).
     pub max_temp_c: f64,
+    /// The own temperature of the part that the fan cools, when it is known.
+    /// Only `max_temp_c` looks at it: the channel's sensor need not see the
+    /// part, and with that alone a CPU at 96° lost its fans.
+    pub part_temp_c: Option<f64>,
 
-    window: Vec<(f64, f64)>, // (time, temp)
+    window: Vec<(f64, f64, f64)>, // (time, temp, the hotter one of temp and part)
     running_since: Option<f64>,
     stopped_at: Option<f64>, // None = not holding the fan off
     baseline: f64,           // stable-window average at the moment of the stop
@@ -40,6 +44,7 @@ impl Default for StopProbe {
             stable_range_c: 3.5,
             fail_retry_seconds: 60.0,
             max_temp_c: 78.0,
+            part_temp_c: None,
             window: Vec::new(),
             running_since: None,
             stopped_at: None,
@@ -63,7 +68,7 @@ impl StopProbe {
     /// `now` is monotonic seconds; `raw_temp` the raw (unaveraged) channel
     /// temperature; `demand` the output the curve/filter wants to write.
     pub fn step(&mut self, now: f64, raw_temp: f64, demand: f64) -> f64 {
-        self.window.push((now, raw_temp));
+        self.window.push((now, raw_temp, self.part_temp_c.map_or(raw_temp, |part| part.max(raw_temp))));
         let cutoff = now - self.run_seconds;
         self.window.retain(|s| s.0 >= cutoff);
 
@@ -72,15 +77,11 @@ impl StopProbe {
                 self.resume(now); // the curve no longer wants the fan anyway
                 return demand;
             }
-            let recent: Vec<f64> = self
-                .window
-                .iter()
-                .filter(|s| s.0 >= now - RISE_AVG_SECONDS)
-                .map(|s| s.1)
-                .collect();
-            let recent = recent.iter().sum::<f64>() / recent.len() as f64;
+            let last = &self.window[self.window.partition_point(|s| s.0 < now - RISE_AVG_SECONDS)..];
+            let recent = last.iter().map(|s| s.1).sum::<f64>() / last.len() as f64;
+            let hottest = last.iter().map(|s| s.2).sum::<f64>() / last.len() as f64;
             if recent > self.baseline + self.stable_range_c
-                || recent > self.max_temp_c
+                || hottest > self.max_temp_c
                 || demand > self.demand_at_stop + 0.01
             {
                 // Heat is building without the fan — hand back to the curve, and if the
@@ -112,7 +113,7 @@ impl StopProbe {
         if max - min > self.stable_range_c {
             return demand;
         }
-        if max > self.max_temp_c {
+        if self.window.iter().any(|s| s.2 > self.max_temp_c) {
             return demand; // too hot to gamble on a stop
         }
 
@@ -240,6 +241,29 @@ mod tests {
         for _ in 0..8 {
             p.step(t, 58.0, 30.0); // > max 57, but 58 < 55 + 3.5 band
             t += 1.0;
+        }
+        assert!(!p.holding());
+    }
+
+    #[test]
+    fn a_hot_part_that_the_channel_does_not_see_counts_too() {
+        // The channel reads a cool sensor on the board; the CPU is at 90°.
+        let mut p = probe();
+        p.part_temp_c = Some(90.0);
+        for t in 0..120 {
+            assert_eq!(p.step(t.into(), 45.0, 30.0), 30.0);
+        }
+        // The CPU gets hot during a trial. One jump of a second is no reason.
+        let mut p = probe();
+        p.part_temp_c = Some(55.0);
+        for t in 0..=30 {
+            p.step(t.into(), 45.0, 30.0);
+        }
+        assert!(p.holding());
+        p.part_temp_c = Some(95.0);
+        assert_eq!(p.step(31.0, 45.0, 30.0), 0.0);
+        for t in 32..38 {
+            p.step(t.into(), 45.0, 30.0);
         }
         assert!(!p.holding());
     }

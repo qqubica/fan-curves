@@ -31,8 +31,14 @@ impl Cell {
         gpu: f32::NAN,
     };
 
+    /// Nothing was recorded.
     pub fn is_empty(&self) -> bool {
-        self.out.1.is_nan()
+        self.out.1.is_nan() && self.average.1.is_nan() && self.raw.1.is_nan()
+    }
+
+    /// Recorded, but the BIOS had the fans, so their speed is not known.
+    pub fn is_not_driven(&self) -> bool {
+        self.out.1.is_nan() && !self.is_empty()
     }
 
     fn join(&mut self, o: &Cell) {
@@ -52,6 +58,7 @@ struct Columns<'a> {
     average: Option<&'a [f32]>,
     raw: Option<&'a [f32]>,
     out: Option<&'a [f32]>,
+    on: Option<&'a [f32]>,
     cpu: Option<&'a [f32]>,
     gpu: Option<&'a [f32]>,
 }
@@ -64,6 +71,7 @@ impl<'a> Columns<'a> {
             average: c("avg"),
             raw: c("raw"),
             out: c("out"),
+            on: c("on"),
             cpu: s.column(col::CPU_CLOCK),
             gpu: s.column(col::GPU_CLOCK),
         }
@@ -72,7 +80,9 @@ impl<'a> Columns<'a> {
     fn cell(&self, i: usize) -> Cell {
         let v = |c: Option<&[f32]>| c.map_or(f32::NAN, |c| c[i]);
         let both = |c| (v(c), v(c));
-        Cell { average: both(self.average), raw: both(self.raw), out: both(self.out), cpu: v(self.cpu), gpu: v(self.gpu) }
+        // The recorded speed is what the curve would have done then.
+        let out = if v(self.on) == 0.0 { (f32::NAN, f32::NAN) } else { both(self.out) };
+        Cell { average: both(self.average), raw: both(self.raw), out, cpu: v(self.cpu), gpu: v(self.gpu) }
     }
 
     /// Sort the ticks between two moments into `n` cells.
@@ -167,6 +177,7 @@ impl History {
             add("raw", c.raw_temp.unwrap_or(f64::NAN));
             add("avg", c.effective_temp);
             add("out", c.output_percent);
+            add("on", f64::from(u8::from(c.in_charge)));
         }
         let clock = |v: Option<f64>| v.map_or(f32::NAN, |v| v as f32);
         row.push((col::CPU_CLOCK.into(), clock(status.cpu_ghz)));
@@ -232,6 +243,19 @@ mod tests {
         assert_eq!((c[3].average, c[3].out), ((40.0, 49.0), (0.0, 20.0)), "a short stop never disappears");
         assert!(c[0].raw.0.is_nan() && c[0].cpu.is_nan());
         assert!(h.cells(0, 1e6, 1e6 + 1000.0, 10, 1e6 + 1000.0).iter().all(Cell::is_empty));
+    }
+
+    #[test]
+    fn a_pause_is_a_hole_in_the_speed_and_not_in_the_record() {
+        let mut h = History::default();
+        for i in 0..100 {
+            let on = if (40..60).contains(&i) { 0.0 } else { 1.0 };
+            h.fine.push(1e6 + f64::from(i), &[("ch|0|avg", 45.0), ("ch|0|out", 20.0), ("ch|0|on", on)]);
+        }
+        let c = h.cells(0, 1e6, 1e6 + 100.0, 100, 1e6 + 100.0);
+        assert!(c.iter().all(|c| !c.is_empty() && c.average.1 == 45.0));
+        assert_eq!(c.iter().filter(|c| c.is_not_driven()).count(), 20);
+        assert!(c[50].is_not_driven() && c[39].out.1 == 20.0);
     }
 
     #[test]

@@ -1141,8 +1141,7 @@ in it. What changed is everything around it.
 - The CPU cooler and the case fans follow a sensor that does not see the CPU; half of the cooler's curve has never come
   (`docs/this-pc.md`). Nobody could see that in the old window. This is why the curve is now drawn over the recorded temperatures, and why
   there is a checkup.
-- The GPU fans started 109 times a day. Moving the first step does not end that, because the driver keeps the fans on at 0 % for as long
-  as it likes. Calm stops do.
+- The GPU fans started from a standstill 91 times a day. Moving the first step does not end that; calm stops do.
 - A tick took 1.6 s, and gaps of ten seconds came under load. All headers now share one write phase, unchanged duties are not written,
   and the daemon has a high priority class.
 - Two crashes had left the fans at their last duty. Hence the guardian, the separate process for the GPU library, and `firmware.json`
@@ -1152,19 +1151,36 @@ in it. What changed is everything around it.
 
 **Decisions**
 
-- *The engine evolved in place, the window was written anew.* The engine had years of measured behaviour in it. The window was egui on
-  OpenGL: 115 MB, a GPU context on a PC whose graphics driver crashes. It is Direct2D in software now, 50 MB, open after 0.12 s, and the workspace needs 59 crates instead of
-  348.
+- *The engine evolved in place, the window was written anew.* The engine had months of measured behaviour in it. The window was egui on
+  OpenGL: 115 MB, a GPU context on a PC whose graphics driver crashes. It is Direct2D in software now, 45 to 57 MB (the same after 75
+  minutes as after ten), open after 0.12 s, and the workspace needs 59 crates instead of 348.
 - *One controller, two users.* `controller.rs` is one channel's decision chain without hardware and clock. The engine runs it live, the
   preview runs it over the recorded week.
 - *A preview must carry the heat.* A plain replay of recorded temperatures would promise silence for free, because the record contains the
-  cooling of the fans as they ran (`whatif.rs`).
+  cooling of the fans as they ran (`whatif.rs`). How strongly the fans cool is measured from the record, against a control group
+  (`cooling.rs`, `docs/lessons/control-group.md`).
 - *History moved from CSV files and a ring in memory to one compact file a day* that the window reads by itself. The logs of 0.4 are
   imported once and stay where they are.
 - *An update proves itself.* The code for the chip was rewritten and cannot be tested without the chip; so `install.ps1` lets the hardware
   decide and goes back to the old version when it says no.
 - *Left out on purpose*: a small panel at the tray icon (the whole window is as fast), and changes that the checkup makes by itself (it
   proposes, the person decides).
+
+**Four reviews before the release** (the engine, the chip driver, the safety of the daemon, the window with tray and installer) read the
+whole code against its own promises. What they found and what changed:
+
+- *Safety that was not there*: with a sensor that does not see the CPU, "Stop all fans", a slow fixed speed and the trial stops had no
+  protection for a hot CPU. All of them watch the dies now.
+- *Things that were said and not known*: the journal wrote that the BIOS had the fans back when a hand-back had failed; a write counted
+  as proved when the command register held it, although the output did not follow; the tray and the window said "the BIOS has the fans"
+  when nobody had them. Now every one of these is read back or asked, and what is owed is tried again.
+- *A single failure that took more than its share*: one fan that refused a speed stopped its whole channel, a profile that another
+  program held open for a moment counted as damaged, a full disk ended the journal, a day with a wrong clock deleted the history.
+- *Ends that did not come back*: a shutdown that the user cancelled left the PC without fan control, and an installer without
+  administrator rights could not end an engine that crashes at every start. Hence the guardian's wait, and `fan-daemon.stop`.
+- *A preview that promised too much* (`docs/lessons/control-group.md`).
+- One claim was wrong: a client that keeps the old pipe open does not stop the engine from coming back. Four kills with one to three
+  such clients showed it.
 
 The README pictures were made with
 

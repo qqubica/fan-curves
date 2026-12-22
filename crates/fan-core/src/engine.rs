@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -77,7 +78,13 @@ pub struct ChannelStatus {
     pub effective_temp: f64,
     #[serde(deserialize_with = "nan_if_null")]
     pub output_percent: f64,
+    /// The device holds this output on every fan of the channel.
     pub applied: bool,
+    /// This program decides over the fans now: `applied`, or a stop that the
+    /// device carries out by itself (a GPU at 0 %). Without it the BIOS has
+    /// them, and the numbers say what the curve would do.
+    #[serde(default)]
+    pub in_charge: bool,
     #[serde(deserialize_with = "nan_if_null")]
     pub target_percent: f64,
     pub reason: OutputReason,
@@ -141,15 +148,21 @@ enum Override {
 /// or above this temperature, even when `StopProbeMaxTempC` is set higher.
 pub const STOP_ALL_MAX_TEMP_C: f64 = 80.0;
 
-/// Why the stop guard ended an override: which override, the channel, and
-/// its raw temperature (for the journal).
+/// Why the stop guard ended an override (for the journal).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuardTrip {
     /// "fan stop" or "fixed speed".
     pub what: &'static str,
-    pub channel: String,
+    /// The channel that got too hot, or "the CPU" itself.
+    pub who: String,
     pub temp_c: f64,
 }
+
+/// A fan that does not take what it is told stays with the firmware for a
+/// while before the next try, longer each time. Trying every tick would make it
+/// flutter between two masters.
+const FIRST_REST_SECONDS: f64 = 5.0;
+const LONGEST_REST_SECONDS: f64 = 60.0;
 
 /// The temperatures of the CPU and GPU themselves, whatever the channels
 /// follow.
@@ -180,11 +193,18 @@ pub struct FanEngine<B: HardwareBackend> {
     gates: HashMap<String, SpikeGate>,
     readings: HashMap<String, f64>,
     dies: DieTemps,
+    /// Whether the CPU and the GPU themselves stay hot. This is watched all
+    /// the time: the overrides need it too, and those have no switch.
     cpu_guard: HeatGuard,
     gpu_guard: HeatGuard,
+    /// Whether the heat guard holds the fans of the CPU, of the GPU, up now.
+    guarding: (bool, bool),
     /// The heat guard's floor per channel, on its way up or down.
     guard_floor: Vec<f64>,
     health: HashMap<String, FanHealth>,
+    /// Fans that did not take their speed: when to try again, and how long
+    /// they rested this time. Gone once they take one.
+    refused: HashMap<String, (f64, f64)>,
     /// Spin one fan up so that the user can find it: id and end time.
     identify: Option<(String, f64)>,
     settings_sig: Option<String>,
@@ -209,8 +229,10 @@ impl<B: HardwareBackend> FanEngine<B> {
             dies: DieTemps::default(),
             cpu_guard: HeatGuard::default(),
             gpu_guard: HeatGuard::default(),
+            guarding: (false, false),
             guard_floor: Vec::new(),
             health: HashMap::new(),
+            refused: HashMap::new(),
             identify: None,
             settings_sig: None,
             last_now: None,
@@ -263,7 +285,7 @@ impl<B: HardwareBackend> FanEngine<B> {
 
     /// Whether the heat guard holds the CPU's or the GPU's fans up now.
     pub fn heat_guard(&self) -> (bool, bool) {
-        (self.cpu_guard.active(), self.gpu_guard.active())
+        self.guarding
     }
 
     /// The reading that the curves believe (see [`SpikeGate`]).
@@ -273,7 +295,7 @@ impl<B: HardwareBackend> FanEngine<B> {
 
     /// Things that happened since the last call and belong in the journal.
     pub fn take_notes(&mut self) -> Vec<(Kind, String)> {
-        self.notes.extend(self.hw.take_notes().into_iter().map(|n| (Kind::Fault, n)));
+        self.notes.extend(self.hw.take_notes());
         std::mem::take(&mut self.notes)
     }
 
@@ -425,12 +447,42 @@ impl<B: HardwareBackend> FanEngine<B> {
         highest(sensor_ids.iter().filter_map(|id| self.hw.read_value(id)))
     }
 
+    /// Whether a control can be driven now: the hardware has it, and it did
+    /// not just refuse a speed.
+    fn usable(&self, id: &str) -> bool {
+        self.hw.controls().iter().any(|c| c.id == id)
+            && self.refused.get(id).is_none_or(|(until, _)| self.last_now.unwrap_or(0.0) >= *until)
+    }
+
+    /// The CPU or GPU that stays hot although an override holds its fans at
+    /// `level`. The sensors of the channels need not see it: on the PC that
+    /// this was written on, the CPU's cooler follows a sensor that read 49°
+    /// while the CPU stood at 96°.
+    fn hot_part(&self, level: f64) -> Option<(String, f64)> {
+        let p = &self.profile;
+        // Only when its fans would run faster without the override.
+        let helps = |cools: fn(&crate::profile::HeatSources) -> bool| {
+            level <= 0.0
+                || p.channels.iter().zip(&self.controllers).any(|(ch, c)| {
+                    let guard = if p.heat_guard_enabled { p.heat_guard_percent } else { 0.0 };
+                    cools(&ch.heat_sources()) && c.demand(ch, p).unwrap_or(0.0).max(guard) > level
+                })
+        };
+        if self.cpu_guard.active() && helps(|c| c.cpu) {
+            return Some(("the CPU".into(), self.dies.cpu?));
+        }
+        if self.gpu_guard.active() && helps(|c| c.gpu) {
+            return Some(("the GPU".into(), self.dies.gpu?));
+        }
+        None
+    }
+
     /// Stop or slow fixed speed, one pass: `level` on every control of every
     /// channel that has a temperature; controls of a channel without one and
     /// controls that no channel owns (a pump can sit there) stay with the
-    /// firmware. When a channel's raw temperature reaches the guard, the
-    /// override ends and every control goes back. Returns the controls whose
-    /// write landed.
+    /// firmware. When a channel's raw temperature reaches the guard, or the
+    /// CPU or GPU itself stays hot, the override ends and every control goes
+    /// back. Returns the controls whose write landed.
     ///
     /// The end of a stop always adds cooling. The end of a fixed speed adds
     /// cooling only when the curve asks for more than `level`; otherwise the
@@ -450,8 +502,8 @@ impl<B: HardwareBackend> FanEngine<B> {
             let enough = level > 0.0 && demand.is_some_and(|d| d <= level);
             (!enough).then(|| (ch.name.clone(), t))
         });
-        if let Some((channel, temp_c)) = hot {
-            self.guard_trip = Some(GuardTrip { what, channel, temp_c });
+        if let Some((who, temp_c)) = hot.or_else(|| self.hot_part(level)) {
+            self.guard_trip = Some(GuardTrip { what, who, temp_c });
             self.over = Override::None;
             self.release_all_controls();
             return HashSet::new();
@@ -460,7 +512,7 @@ impl<B: HardwareBackend> FanEngine<B> {
         let mut driven = Vec::new();
         for (i, temp) in temps.iter().enumerate() {
             for id in &self.profile.channels[i].control_ids {
-                if temp.is_some() {
+                if temp.is_some() && self.usable(id) {
                     let level = if self.identifying(id) { 100.0 } else { level };
                     self.hw.set_control(id, level);
                     driven.push(id.clone());
@@ -478,27 +530,52 @@ impl<B: HardwareBackend> FanEngine<B> {
             .collect();
         for id in unowned { self.hw.release_control(&id); }
         self.hw.commit();
-        self.landed(driven)
+        self.landed(driven, level)
     }
 
     /// Every discovered control at 100 %, owned or not, with or without a
     /// temperature: nothing cools more, so nothing needs a guard.
     fn drive_all_full(&mut self) -> HashSet<String> {
-        let ids: Vec<String> = self.hw.controls().iter().map(|c| c.id.clone()).collect();
+        let ids: Vec<String> = self.hw.controls().iter().map(|c| c.id.clone()).filter(|id| self.usable(id)).collect();
         for id in &ids { self.hw.set_control(id, 100.0); }
         self.hw.commit();
-        self.landed(ids)
+        self.landed(ids, 100.0)
     }
 
-    /// The controls whose write landed; the others go back to the firmware.
-    fn landed(&mut self, ids: Vec<String>) -> HashSet<String> {
+    /// The controls that took `level`; the others go back to the firmware.
+    fn landed(&mut self, ids: Vec<String>, level: f64) -> HashSet<String> {
         let (ok, failed): (Vec<_>, Vec<_>) =
             ids.into_iter().partition(|id| self.hw.control_write_succeeded(id));
-        if !failed.is_empty() {
-            for id in &failed { self.hw.release_control(id); }
-            self.hw.commit();
+        // At 0 % a GPU's fans belong to its driver: that is no refusal.
+        let failed: Vec<String> = failed.into_iter().filter(|id| !self.with_its_driver(id, level)).collect();
+        for id in &ok {
+            self.refused.remove(id);
         }
+        self.refuse(&failed);
         ok.into_iter().collect()
+    }
+
+    /// Whether this is a device that takes its fan back at 0 %.
+    fn with_its_driver(&self, id: &str, output: f64) -> bool {
+        output <= 0.01 && self.hw.controls().iter().any(|c| c.id == id && c.zero_is_automatic)
+    }
+
+    /// These did not take their speed: the firmware has them for a while.
+    fn refuse(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.hw.release_control(id);
+            let before = self.refused.get(id).map(|(_, rest)| *rest);
+            let rest = before.map_or(FIRST_REST_SECONDS, |r| (r * 2.0).min(LONGEST_REST_SECONDS));
+            self.refused.insert(id.clone(), (self.last_now.unwrap_or(0.0) + rest, rest));
+            if before.is_none() {
+                let text = format!("{} does not take its speed; the BIOS has it", name_of(&self.hw, &self.profile, id));
+                self.notes.push((Kind::Fault, text));
+            }
+        }
+        self.hw.commit();
     }
 
     fn release_all_controls(&mut self) {
@@ -506,6 +583,13 @@ impl<B: HardwareBackend> FanEngine<B> {
         ids.extend(self.owned_controls());
         for id in ids { self.hw.release_control(&id); }
         self.hw.commit();
+    }
+
+    /// The program ends: every control goes back, and this waits until the
+    /// device has them. Returns the names of those that it does not have then.
+    pub fn end(&mut self, patience: Duration) -> Vec<String> {
+        self.stop_applying();
+        self.hw.end(patience)
     }
 
     /// Begin writing PWM (until then the engine only monitors/previews).
@@ -527,6 +611,7 @@ impl<B: HardwareBackend> FanEngine<B> {
         self.controllers.clear();
         self.gates.clear();
         self.health.clear();
+        self.refused.clear();
         self.cpu_guard.reset();
         self.gpu_guard.reset();
     }
@@ -591,32 +676,36 @@ impl<B: HardwareBackend> FanEngine<B> {
         self.dies = dies;
     }
 
+    /// Watch the parts themselves, whoever drives the fans now.
+    fn watch_the_dies(&mut self, now: f64) {
+        let p = &self.profile;
+        self.cpu_guard.step(now, self.dies.cpu, p.heat_guard_temp_c, p.heat_guard_seconds);
+        self.gpu_guard.step(now, self.dies.gpu, p.heat_guard_temp_c, p.heat_guard_seconds);
+    }
+
     /// The heat guard's minimum for every channel, one tick further on its
     /// glide. A guard trip must not make the fans jump either.
-    fn step_heat_guard(&mut self, now: f64, dt: f64) {
+    fn step_heat_guard(&mut self, dt: f64) {
         let p = &self.profile;
         self.guard_floor.resize(p.channels.len(), 0.0);
-        if !p.heat_guard_enabled {
-            self.cpu_guard.reset();
-            self.gpu_guard.reset();
-            self.guard_floor.fill(0.0);
-            return;
-        }
-        let was = (self.cpu_guard.active(), self.gpu_guard.active());
-        let cpu = self.cpu_guard.step(now, self.dies.cpu, p.heat_guard_temp_c, p.heat_guard_seconds);
-        let gpu = self.gpu_guard.step(now, self.dies.gpu, p.heat_guard_temp_c, p.heat_guard_seconds);
+        let works = p.heat_guard_enabled && self.applying && self.over == Override::None;
+        let (cpu, gpu) = (works && self.cpu_guard.active(), works && self.gpu_guard.active());
+        let was = std::mem::replace(&mut self.guarding, (cpu, gpu));
         for (part, was, is, die) in
             [("CPU", was.0, cpu, self.dies.cpu), ("GPU", was.1, gpu, self.dies.gpu)]
         {
-            if was != is {
-                let temp = die.map_or(String::new(), |t| format!(" at {t:.0}°"));
-                let text = if is {
-                    format!("heat guard on: the {part} stays hot{temp}; its fans run at {:.0}% or more", p.heat_guard_percent)
-                } else {
-                    format!("heat guard off: the {part} has cooled{temp}")
-                };
+            let temp = die.map_or(String::new(), |t| format!(" at {t:.0}°"));
+            if is && !was {
+                let text = format!("heat guard on: the {part} stays hot{temp}; its fans run at {:.0}% or more", p.heat_guard_percent);
                 self.notes.push((Kind::Guard, text));
+            } else if was && works && !is {
+                // A pause or an override ends it too, and has its own entry.
+                self.notes.push((Kind::System, format!("heat guard off: the {part} has cooled{temp}")));
             }
+        }
+        if !p.heat_guard_enabled {
+            self.guard_floor.fill(0.0);
+            return;
         }
         for (ch, floor) in p.channels.iter().zip(&mut self.guard_floor) {
             let cools = ch.heat_sources();
@@ -637,6 +726,7 @@ impl<B: HardwareBackend> FanEngine<B> {
         self.last_now = Some(now);
         self.hw.update();
         self.read_sensors();
+        self.watch_the_dies(now);
         self.end_identify_when_due(now);
         self.end_fixed_when_due(now);
         let override_writes = self.drive_override(); // may end the override
@@ -653,7 +743,7 @@ impl<B: HardwareBackend> FanEngine<B> {
             }
         }
         self.settings_sig = Some(sig);
-        self.step_heat_guard(now, dt);
+        self.step_heat_guard(dt);
 
         // Decide every channel first, then write all of them in one device
         // transaction.
@@ -661,16 +751,22 @@ impl<B: HardwareBackend> FanEngine<B> {
             temp: Option<f64>,
             decision: Option<Decision>,
             drives: bool,
+            /// The fans that take part. One that the hardware does not have
+            /// (its driver is late) must not take the others down with it.
+            fans: Vec<String>,
         }
         let curves_drive = self.applying && self.over == Override::None;
         let mut plans = Vec::with_capacity(n);
         for i in 0..n {
             let ch = &self.profile.channels[i];
             let temp = self.channel_temp(&ch.sensor_ids);
-            let drives = curves_drive && temp.is_some() && ch.enabled && !ch.control_ids.is_empty();
+            let fans: Vec<String> = ch.control_ids.iter().filter(|id| self.usable(id)).cloned().collect();
+            let drives = curves_drive && temp.is_some() && ch.enabled && !fans.is_empty();
+            let cools = ch.heat_sources();
+            let part = highest([self.dies.cpu.filter(|_| cools.cpu), self.dies.gpu.filter(|_| cools.gpu)].into_iter().flatten());
             let decision = temp.map(|temp| {
                 let curve = FanCurve::new(&ch.points);
-                let mut d = self.controllers[i].step(now, temp, &curve, ch, &self.profile, drives);
+                let mut d = self.controllers[i].step(now, temp, part, &curve, ch, &self.profile, drives);
                 let guard = self.guard_floor[i];
                 if drives && guard > d.output {
                     d.reason = OutputReason::HeatGuard;
@@ -681,7 +777,7 @@ impl<B: HardwareBackend> FanEngine<B> {
             });
             if drives {
                 let output = decision.as_ref().map_or(0.0, |d| d.output);
-                for id in &ch.control_ids {
+                for id in &fans {
                     let output = if self.identifying(id) { 100.0 } else { output };
                     self.hw.set_control(id, output);
                 }
@@ -694,27 +790,25 @@ impl<B: HardwareBackend> FanEngine<B> {
                     }
                 }
             }
-            plans.push(Plan { temp, decision, drives });
+            plans.push(Plan { temp, decision, drives, fans });
         }
         self.hw.commit();
 
         let mut statuses = Vec::with_capacity(n);
-        let mut any_failed = false;
+        let mut failed: Vec<String> = Vec::new();
         for (i, plan) in plans.iter().enumerate() {
             let ch = &self.profile.channels[i];
-            let mut applied =
-                plan.drives && ch.control_ids.iter().all(|id| self.hw.control_write_succeeded(id));
+            let mut applied = plan.drives && plan.fans.iter().all(|id| self.hw.control_write_succeeded(id));
+            let output = plan.decision.as_ref().map_or(f64::NAN, |d| d.output);
+            let took = |id: &String| self.hw.control_write_succeeded(id) || self.with_its_driver(id, output);
             // A GPU fan at 0 % is with its driver, as intended: not ours, but
             // the stop is a stop, and the clocks of the stops count it.
-            let stopped_by_design = plan.drives
-                && plan.decision.as_ref().is_some_and(|d| d.output <= 0.01)
-                && ch.control_ids.iter().all(|id| {
-                    self.hw.control_write_succeeded(id)
-                        || self.hw.controls().iter().any(|c| c.id == *id && c.zero_is_automatic)
-                });
+            let stopped_by_design = plan.drives && output <= 0.01 && plan.fans.iter().all(took);
             if plan.drives && !applied && !stopped_by_design {
-                for id in &ch.control_ids { self.hw.release_control(id); }
-                any_failed = true;
+                // Only those: the others go on cooling.
+                failed.extend(plan.fans.iter().filter(|id| !took(id)).cloned());
+            } else if plan.drives && !self.refused.is_empty() {
+                self.refused.retain(|id, _| !plan.fans.contains(id));
             }
             // While the BIOS (or nothing) drives the fan, the stopped/running
             // clocks must not run.
@@ -734,8 +828,7 @@ impl<B: HardwareBackend> FanEngine<B> {
             // curves resume on valid evidence when it ends. Report the
             // override only where every write landed: a GPU fan at 0 % is
             // driver automatic, and a failed write is back with the firmware.
-            let landed = !ch.control_ids.is_empty()
-                && ch.control_ids.iter().all(|id| override_writes.contains(id));
+            let landed = !plan.fans.is_empty() && plan.fans.iter().all(|id| override_writes.contains(id));
             let forced = match self.over {
                 Override::Fixed(p) if landed => Some((f64::from(p), OutputReason::FixedSpeed)),
                 Override::Stop if landed => Some((0.0, OutputReason::FansStopped)),
@@ -752,7 +845,6 @@ impl<B: HardwareBackend> FanEngine<B> {
 
             let rpms: Vec<Option<f64>> =
                 ch.control_ids.iter().map(|id| self.hw.read_control_rpm(id)).collect();
-            let duty = applied.then_some(d.output);
             let mut push = false;
             let stuck: Vec<bool> = ch
                 .control_ids
@@ -763,10 +855,13 @@ impl<B: HardwareBackend> FanEngine<B> {
                         self.health.insert(id.clone(), FanHealth::default());
                     }
                     let countable = self.hw.controls().iter().find(|c| c.id == *id).and_then(|c| c.tach_floor_rpm);
+                    // The one that somebody looks for runs at another speed.
+                    let sought = self.identify.as_ref().is_some_and(|(i, _)| i == id);
+                    let duty = (applied && plan.fans.contains(id) && !sought).then_some(d.output);
                     let Some(h) = self.health.get_mut(id) else { return false };
-                    let was = h.stuck();
                     let is = h.step(now, duty, *rpm, countable);
-                    if is && !was {
+                    push |= h.wants_push(now);
+                    if h.is_news() {
                         self.notes.push((
                             Kind::Fault,
                             format!(
@@ -776,7 +871,6 @@ impl<B: HardwareBackend> FanEngine<B> {
                                 name_of(&self.hw, &self.profile, id)
                             ),
                         ));
-                        push = true;
                     }
                     is
                 })
@@ -785,7 +879,7 @@ impl<B: HardwareBackend> FanEngine<B> {
             // again, once a minute, until it turns.
             if push && self.controllers[i].push_again(now) {
                 for id in &ch.control_ids {
-                    if let Some(h) = self.health.get_mut(id) { h.give_time(); }
+                    if let Some(h) = self.health.get_mut(id) { h.pushed(); }
                 }
             }
             statuses.push(ChannelStatus {
@@ -794,6 +888,7 @@ impl<B: HardwareBackend> FanEngine<B> {
                 effective_temp: d.average,
                 output_percent: d.output,
                 applied,
+                in_charge: applied || stopped_by_design,
                 target_percent: d.target,
                 reason: d.reason,
                 reason_level: d.reason_level,
@@ -802,9 +897,7 @@ impl<B: HardwareBackend> FanEngine<B> {
                 stuck,
             });
         }
-        if any_failed {
-            self.hw.commit();
-        }
+        self.refuse(&failed);
         statuses
     }
 
@@ -861,6 +954,9 @@ mod tests {
         die: Option<f64>,
         rpm: f64,
         fail: bool,
+        /// One control that takes nothing.
+        broken: Option<&'static str>,
+        releases: u32,
         pwm: PwmLog,
         sensors: Vec<HwSensor>,
         controls: Vec<HwControl>,
@@ -873,6 +969,8 @@ mod tests {
                 die: None,
                 rpm: 1000.0,
                 fail: false,
+                broken: None,
+                releases: 0,
                 pwm: Rc::new(RefCell::new(HashMap::new())),
                 sensors: vec![
                     HwSensor::new("t0", "CPU", SensorKind::Temp),
@@ -911,11 +1009,12 @@ mod tests {
         fn set_control(&mut self, id: &str, percent: f64) {
             self.pwm.borrow_mut().insert(id.into(), Some(percent));
         }
-        fn control_write_succeeded(&self, _id: &str) -> bool {
+        fn control_write_succeeded(&self, id: &str) -> bool {
             let with_the_driver = self.controls[0].zero_is_automatic && self.written() == Some(0.0);
-            !self.fail && !with_the_driver
+            !self.fail && self.broken != Some(id) && !with_the_driver
         }
         fn release_control(&mut self, id: &str) {
+            self.releases += 1;
             self.pwm.borrow_mut().insert(id.into(), None);
         }
         fn read_control_rpm(&self, _id: &str) -> Option<f64> {
@@ -1188,7 +1287,7 @@ mod tests {
         assert_ne!(status[0].reason, OutputReason::FansStopped);
         assert!(status[0].applied && status[0].output_percent > 0.0, "curves take over at once");
         let trip = engine.take_guard_trip().expect("trip recorded");
-        assert_eq!(trip, GuardTrip { what: "fan stop", channel: "CPU cooler".into(), temp_c: STOP_ALL_MAX_TEMP_C });
+        assert_eq!(trip, GuardTrip { what: "fan stop", who: "CPU cooler".into(), temp_c: STOP_ALL_MAX_TEMP_C });
         assert_eq!(engine.take_guard_trip(), None, "reported once");
     }
 
@@ -1426,6 +1525,93 @@ mod tests {
         assert_ne!(st[0].reason, OutputReason::HeatGuard);
     }
 
+    /// The channel follows a cool sensor on the board, as on the PC that this
+    /// was written on. An override must end all the same when the CPU cooks.
+    #[test]
+    fn an_override_ends_for_a_hot_cpu_that_no_channel_sees() {
+        let ended = |guard: bool, start: fn(&mut FanEngine<FakeHw>)| {
+            let mut p = profile();
+            p.heat_guard_enabled = guard;
+            let mut hw = FakeHw::new();
+            hw.die = Some(60.0);
+            let mut e = FanEngine::new(hw, p);
+            e.apply();
+            for t in 0..10 {
+                e.tick(t.into());
+            }
+            start(&mut e);
+            e.hw.die = Some(96.0);
+            for t in 10..60 {
+                e.tick(t.into());
+            }
+            let trip = e.take_guard_trip();
+            assert_eq!(trip.is_some(), !e.fans_stopped() && e.fixed_speed().is_none());
+            (trip.map(|t| (t.who, t.temp_c)), e.take_notes(), e.backend().written())
+        };
+        let the_cpu = Some(("the CPU".to_string(), 96.0));
+        assert_eq!(ended(false, |e| e.set_fans_stopped(true)).0, the_cpu);
+        // With the heat guard on, the fans then run at its speed, and the
+        // journal says so only now that it is true.
+        let (trip, notes, speed) = ended(true, |e| e.set_fans_stopped(true));
+        assert_eq!((trip, speed), (the_cpu.clone(), Some(60.0)));
+        assert_eq!(notes.iter().filter(|n| n.1.starts_with("heat guard on")).count(), 1);
+        // 30 % is less than the guard would give, but more than the curve
+        // does: without the guard its end would only slow the fans.
+        assert_eq!(ended(true, |e| e.set_fixed_speed(Some(30))).0, the_cpu);
+        assert_eq!(ended(false, |e| e.set_fixed_speed(Some(30))).0, None);
+        assert_eq!(ended(true, |e| e.set_fixed_speed(Some(100))).0, None);
+    }
+
+    #[test]
+    fn a_paused_heat_guard_claims_nothing() {
+        let mut p = profile();
+        p.heat_guard_enabled = true;
+        let mut hw = FakeHw::new();
+        hw.die = Some(96.0);
+        let mut e = FanEngine::new(hw, p);
+        for t in 0..60 {
+            e.tick(t.into());
+        }
+        assert!(e.take_notes().is_empty() && e.heat_guard() == (false, false), "the BIOS has the fans");
+        e.apply();
+        e.tick(60.0);
+        assert!(e.heat_guard().0 && e.take_notes()[0].1.starts_with("heat guard on"));
+        e.stop_applying();
+        e.tick(61.0);
+        assert!(!e.heat_guard().0 && e.take_notes().is_empty(), "a pause is not a cool CPU");
+    }
+
+    #[test]
+    fn one_fan_that_is_missing_or_broken_leaves_the_others_alone() {
+        let mut p = profile();
+        p.channels[0].control_ids = vec!["c0".into(), "c1".into(), "gone".into()];
+        let mut hw = FakeHw::new();
+        hw.temp = 60.0;
+        hw.controls.push(HwControl::new("c1", "SYS_FAN"));
+        let mut e = FanEngine::new(hw, p);
+        e.apply();
+        for t in 0..60 {
+            let st = e.tick(t.into());
+            assert!(st[0].applied && st[0].in_charge, "{t}");
+        }
+        assert_eq!((e.hw.releases, e.hw.written()), (0, Some(40.0)));
+        assert!(e.take_notes().is_empty());
+        // One header stops taking orders.
+        e.hw.broken = Some("c1");
+        for t in 60..660 {
+            e.tick(t.into());
+        }
+        assert_eq!(e.hw.written(), Some(40.0));
+        assert!((10..20).contains(&e.hw.releases), "it is tried again now and then: {}", e.hw.releases);
+        let notes = e.take_notes();
+        assert!(notes.len() == 1 && notes[0].1.starts_with("SYS_FAN does not take its speed"), "{notes:?}");
+        e.hw.broken = None;
+        for t in 660..740 {
+            e.tick(t.into());
+        }
+        assert_eq!(e.hw.pwm.borrow()["c1"], Some(40.0));
+    }
+
     #[test]
     fn heat_guard_is_off_for_a_profile_that_never_heard_of_it() {
         let p: Profile = serde_json::from_str(r#"{"Name":"old","Channels":[{"Name":"CPU cooler"}]}"#).unwrap();
@@ -1500,9 +1686,39 @@ mod tests {
         let seen = run(&mut e, 90);
         assert_eq!(seen[2].reason, OutputReason::StartHelp);
         assert!(seen.iter().any(|s| s.stuck == [true]), "the fault is visible");
-        let pushes = seen.windows(2).filter(|w| w[0].output_percent < 40.0 && w[1].output_percent == 40.0).count();
-        assert_eq!(pushes, 2, "one push at the start, one when it was found stuck");
-        assert!(e.take_notes().iter().any(|n| n.1.contains("does not turn")));
+        let pushes = |seen: &[ChannelStatus]| {
+            seen.windows(2).filter(|w| w[0].output_percent < 40.0 && w[1].output_percent == 40.0).count()
+        };
+        assert_eq!(pushes(&seen), 2, "one push at the start, one when it was found stuck");
+        // It is dead for good: it shows all the time, and is said once.
+        let seen = run(&mut e, 1200);
+        assert!(seen.iter().all(|s| s.stuck == [true]));
+        assert!((15..=20).contains(&pushes(&seen)), "{}", pushes(&seen));
+        assert_eq!(e.take_notes().iter().filter(|n| n.1.contains("does not turn")).count(), 1);
+    }
+
+    /// At full speed any fan turns. That says nothing about 20 %.
+    #[test]
+    fn identify_teaches_nothing_about_the_speed_of_the_curve() {
+        let mut p = profile();
+        p.channels[0].points = vec![CurvePoint::new(20.0, 20.0)];
+        let mut hw = FakeHw::new();
+        hw.rpm = 0.0; // 285 rpm, which the board cannot count
+        hw.controls[0].tach_floor_rpm = Some(293.0);
+        let mut e = FanEngine::new(hw, p);
+        e.apply();
+        for t in 0..60 {
+            e.tick(t.into());
+        }
+        e.identify("c0", 5.0);
+        e.hw.rpm = 1500.0;
+        for t in 60..66 {
+            e.tick(t.into());
+        }
+        e.hw.rpm = 0.0;
+        for t in 66..300 {
+            assert_eq!(e.tick(t.into())[0].stuck, [false], "{t}");
+        }
     }
 
     /// A GPU fan at 0 % is with its driver. The calm stops and the trial

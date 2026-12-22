@@ -8,9 +8,9 @@
 #                   the tasks.
 #
 # An update is only kept when the new daemon proves that it drives the fans
-# ("fan-daemon --check": every command read back from the hardware). Otherwise
-# the version that ran before comes back by itself. It stays in the folder
-# "previous" until the next update:
+# ("fan-daemon --check": every command and every output read back from the
+# hardware, twelve ticks in a row). Otherwise the version that ran before comes
+# back by itself. It stays in the folder "previous" until the next update:
 #
 #   Go back by hand:  windows\install.ps1 -Undo
 #
@@ -28,10 +28,15 @@ $built = Join-Path $repo 'target\release'
 $install = Join-Path $env:LOCALAPPDATA 'Programs\FanCurvesRust'
 $previous = Join-Path $install 'previous'
 $profileFile = Join-Path $env:APPDATA 'FanCurves\profile.json'
+$daemon = Join-Path $install 'fan-daemon.exe'
 $binaries = 'fan-daemon.exe', 'fan-tray.exe', 'fan-ui.exe'
 $launchers = 'register-autostart.ps1', 'start-daemon.vbs'
 $tasks = 'FanCurvesDaemon', 'FanCurvesTray'
 $checkSeconds = 45
+# Asks the daemon's guardian to end, see Stop-Daemon.
+$stopRequest = Join-Path $install 'fan-daemon.stop'
+# There while the installed version has not passed its check.
+$unproven = Join-Path $install 'unproven'
 
 # True when both logon tasks exist and start something inside $install.
 function Test-TasksRegistered {
@@ -49,6 +54,10 @@ function Test-TasksRegistered {
 
 function Start-Stack {
     foreach ($name in $tasks) {
+        # A task that still ends would swallow the new start.
+        for ($i = 0; $i -lt 20 -and (Get-ScheduledTask -TaskName $name).State -eq 'Running'; $i++) {
+            Start-Sleep -Milliseconds 250
+        }
         & schtasks.exe /Run /TN $name | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "The $name task did not start." }
     }
@@ -75,23 +84,47 @@ function Test-Daemon([string]$client) {
     return (Invoke-Tool $client '--send ping').Code -eq 0
 }
 
+# True while a program runs from this file: Windows lets nobody write to it then.
+function Test-InUse([string]$file) {
+    if (-not (Test-Path -LiteralPath $file)) { return $false }
+    try {
+        [IO.File]::Open($file, 'Open', 'ReadWrite', 'None').Close()
+        return $false
+    } catch {
+        return $true
+    }
+}
+
 # Over IPC, so that the daemon hands the fans back before its file is replaced.
-function Stop-Stack([string]$client) {
+# A daemon that crashes at every start never answers. This script has no right
+# to end it, but its guardian looks for a file beside the program.
+function Stop-Daemon([string]$client) {
     if (Test-Daemon $client) {
         $null = Invoke-Tool $client '--send shutdown'
-        for ($i = 0; $i -lt 30 -and (Test-Daemon $client); $i++) { Start-Sleep -Milliseconds 500 }
-        if (Test-Daemon $client) { throw 'The running daemon did not shut down.' }
+        for ($i = 0; $i -lt 40 -and (Test-InUse $daemon); $i++) { Start-Sleep -Milliseconds 500 }
     }
-    # The tray and the window, but only the ones from the install directory.
+    if (Test-InUse $daemon) {
+        Set-Content -LiteralPath $stopRequest -Value 'the installer asks for the end'
+        for ($i = 0; $i -lt 120 -and (Test-InUse $daemon); $i++) { Start-Sleep -Milliseconds 500 }
+        Remove-Item -LiteralPath $stopRequest -ErrorAction SilentlyContinue
+    }
+    if (Test-InUse $daemon) { throw 'The running daemon did not end.' }
+}
+
+# The tray and the window, but only the ones from the install directory. One
+# with more rights than this script stays, and Copy-Files knows a way.
+function Stop-Clients {
     Get-CimInstance Win32_Process | Where-Object {
         $_.Name -in @('fan-tray.exe', 'fan-ui.exe') -and
         $_.ExecutablePath -and
         $_.ExecutablePath.StartsWith($install + '\', [StringComparison]::OrdinalIgnoreCase)
     } | ForEach-Object {
         $process = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
-        if ($process) {
-            Stop-Process -Id $process.Id
-            if (-not $process.WaitForExit(10000)) { throw "$($_.Name) (pid $($process.Id)) did not exit." }
+        try {
+            Stop-Process -InputObject $process
+            $null = $process.WaitForExit(10000)
+        } catch {
+            # It has ended by itself, or it may not be stopped from here.
         }
     }
 }
@@ -99,14 +132,24 @@ function Stop-Stack([string]$client) {
 function Copy-Files([string[]]$files, [string]$to) {
     New-Item -ItemType Directory -Path $to -Force | Out-Null
     foreach ($file in $files) {
+        $target = Join-Path $to (Split-Path -Leaf $file)
         # A process that has just ended can hold its file for a moment.
         for ($attempt = 1; ; $attempt++) {
             try {
-                Copy-Item -LiteralPath $file -Destination $to -Force
+                Copy-Item -LiteralPath $file -Destination $target -Force
                 break
             } catch [System.IO.IOException] {
-                if ($attempt -ge 20) { throw }
-                Start-Sleep -Milliseconds 250
+                if ($attempt -eq 20 -and $target -notlike '*\fan-daemon.exe') {
+                    # A running program can be renamed, and the new one takes
+                    # its place. Not the daemon: its guardian would go on with
+                    # whatever has the name.
+                    Move-Item -LiteralPath $target -Destination "$target.$([Guid]::NewGuid().ToString('N')).old"
+                    Write-Output "$(Split-Path -Leaf $target) still runs; close it to get the new version."
+                } elseif ($attempt -ge 20) {
+                    throw
+                } else {
+                    Start-Sleep -Milliseconds 250
+                }
             }
         }
     }
@@ -135,12 +178,18 @@ function Get-Verdict([string]$daemon) {
 }
 
 function Restore-Previous {
-    $files = $binaries + $launchers | ForEach-Object { Join-Path $previous $_ } | Where-Object { Test-Path $_ }
+    $files = @($binaries + $launchers | ForEach-Object { Join-Path $previous $_ } | Where-Object { Test-Path $_ })
     if (-not ($files -like '*fan-daemon.exe')) { throw "There is no earlier version in $previous" }
     $client = Join-Path $previous 'fan-daemon.exe'
-    Stop-Stack $client
-    Copy-Files $files $install
-    Start-Stack
+    try {
+        Stop-Daemon $client
+        Stop-Clients
+        Copy-Files $files $install
+        Remove-Item -LiteralPath $unproven -ErrorAction SilentlyContinue
+    } finally {
+        # Whatever went wrong: the fans must not be left without a daemon.
+        Start-Stack
+    }
     if (-not (Wait-Daemon $client)) { throw "The earlier version is back in $install, but its daemon does not answer." }
 }
 
@@ -150,8 +199,6 @@ $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
 if (-not $elevated -and -not (Test-TasksRegistered)) {
     throw 'The logon tasks are not registered yet. Run this script once from an elevated PowerShell.'
 }
-$daemon = Join-Path $install 'fan-daemon.exe'
-
 if ($Undo) {
     Restore-Previous
     Write-Output "The version before the last update runs again: $((Invoke-Tool $daemon '--send ping').Text)"
@@ -167,17 +214,30 @@ foreach ($name in $binaries) {
     if (-not (Test-Path (Join-Path $built $name))) { throw "Missing build output: $name" }
 }
 
-$isUpdate = Test-Path $daemon
-if ($isUpdate) {
-    $old = $binaries + $launchers | ForEach-Object { Join-Path $install $_ } | Where-Object { Test-Path $_ }
+Get-ChildItem -Path $install -Filter '*.old' -ErrorAction SilentlyContinue |
+    Remove-Item -ErrorAction SilentlyContinue
+# A version that never passed its check, or that runs and does not answer, is
+# nothing to go back to. The one before it stays the way back then.
+$broken = (Test-Path $unproven) -or ((Test-InUse $daemon) -and -not (Wait-Daemon $daemon))
+if ((Test-Path $daemon) -and -not $broken) {
+    $old = @($binaries + $launchers | ForEach-Object { Join-Path $install $_ } | Where-Object { Test-Path $_ })
     if (Test-Path $profileFile) { $old += $profileFile }
     Copy-Files $old $previous
 }
+$canGoBack = Test-Path (Join-Path $previous 'fan-daemon.exe')
 # Commands go through a copy that is known to work and that no later step
 # replaces: the new one can be what is broken.
-$client = Join-Path $(if ($isUpdate) { $previous } else { $built }) 'fan-daemon.exe'
-Stop-Stack $client
+$client = Join-Path $(if ($canGoBack) { $previous } else { $built }) 'fan-daemon.exe'
 try {
+    Stop-Daemon $client
+} catch {
+    Start-Stack # in case it still ends
+    throw "$_ Nothing was changed."
+}
+try {
+    Stop-Clients
+    New-Item -ItemType Directory -Path $install -Force | Out-Null
+    Set-Content -LiteralPath $unproven -Value 'This version has not passed its check yet.'
     Copy-Files (@($binaries | ForEach-Object { Join-Path $built $_ }) +
         @($launchers | ForEach-Object { Join-Path $PSScriptRoot $_ })) $install
     if ($elevated) {
@@ -192,10 +252,11 @@ try {
 }
 
 if (-not $verdict.Good) {
-    if (-not $isUpdate) { throw "Installed in $install, but it does not work yet: $($verdict.Text)" }
+    if (-not $canGoBack) { throw "Installed in $install, but it does not work yet: $($verdict.Text)" }
     Restore-Previous
     throw "The new version did not pass its check, so the one before runs again. What was wrong: $($verdict.Text)"
 }
+Remove-Item -LiteralPath $unproven
 
 # Per-user Start-menu entry. Rewritten on every run, so it always points at
 # the install directory.
@@ -210,4 +271,4 @@ $shortcut.Save()
 
 Write-Output $verdict.Text
 Write-Output "Fan Curves is installed in $install"
-if ($isUpdate) { Write-Output 'The version before it is kept; "windows\install.ps1 -Undo" brings it back.' }
+if ($canGoBack) { Write-Output 'The version before it is kept; "windows\install.ps1 -Undo" brings it back.' }

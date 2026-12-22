@@ -112,7 +112,11 @@ fn cells(tick: &[Row], profile: &Profile) -> Vec<OwnedCell> {
         add("out", col::TENTHS, Some(row.out));
         add("target", col::TENTHS, Some(row.target));
         add("why", col::WHOLE, Some(row.why.code().into()));
-        add("on", col::WHOLE, Some(f64::from(u8::from(row.applied))));
+        // A GPU at 0 % was never "applied", because its driver has the fans
+        // then. It was a stop all the same while the other channels ran.
+        let gpu = !ch.control_ids.is_empty() && ch.control_ids.iter().all(|id| id.contains("/nvidiagpu/"));
+        let on = row.applied || (gpu && row.out <= 0.01 && tick.iter().any(|r| r.applied));
+        add("on", col::WHOLE, Some(f64::from(u8::from(on))));
     }
     out
 }
@@ -149,6 +153,11 @@ mod tests {
         assert_eq!(s.column("r|f2").unwrap(), [311.0, 0.0]);
         assert!(s.column("ch|1|raw").unwrap()[1].is_nan());
         assert_eq!(s.column("ch|1|on").unwrap(), [1.0, 0.0]);
+        // The same log of a GPU: at 0 % its driver had the fans, as intended.
+        p.channels[1].control_ids = vec!["/nvidiagpu/0/control/0".into(), "/nvidiagpu/0/control/1".into()];
+        let into = dir.join("gpu");
+        telemetry(&dir.join("logs"), &p, 3600, &into).unwrap();
+        assert_eq!(store::read(&into, 0.0, 1e11, |_| true).column("ch|1|on").unwrap(), [1.0, 1.0]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -69,17 +69,15 @@ pub struct Journal {
     next: u64,
     /// Write lines to the file; off = keep them in memory only.
     pub on_disk: bool,
+    /// The last line could not be written.
     failed: bool,
 }
 
 impl Journal {
     pub fn open(dir: &Path) -> Self {
-        let failed = fs::create_dir_all(dir).is_err();
+        let _ = fs::create_dir_all(dir);
         let path = dir.join(FILE);
-        if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
-            let _ = fs::rename(&path, dir.join(OLD_FILE));
-        }
-        let mut me = Self { path, recent: VecDeque::new(), next: 1, on_disk: true, failed };
+        let mut me = Self { path, recent: VecDeque::new(), next: 1, on_disk: true, failed: false };
         for e in tail(&me.path, 200_000) {
             me.remember(e);
         }
@@ -95,16 +93,35 @@ impl Journal {
     }
 
     pub fn add(&mut self, e: Event) {
-        if self.on_disk && !self.failed {
-            let line = serde_json::to_string(&e).expect("an event serializes") + "\n";
-            self.failed = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-                .and_then(|mut f| f.write_all(line.as_bytes()))
-                .is_err();
+        if self.on_disk {
+            let failed = self.write(&e).is_err();
+            if failed && !self.failed {
+                // Said where it can still be read: in memory.
+                let text = "the journal cannot be written; it is only kept until the program ends".into();
+                self.remember(Event { t: e.t, kind: Kind::Fault, channel: None, text });
+            }
+            self.failed = failed;
         }
         self.remember(e);
+    }
+
+    fn write(&self, e: &Event) -> std::io::Result<()> {
+        if fs::metadata(&self.path).is_ok_and(|m| m.len() > MAX_BYTES) {
+            let _ = fs::rename(&self.path, self.path.with_file_name(OLD_FILE));
+        }
+        let mut line = serde_json::to_string(e).expect("an event serializes") + "\n";
+        let mut f = fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path)?;
+        // A power cut can have torn the last line. It must not take this one
+        // with it.
+        let mut last = *b"\n";
+        if f.metadata()?.len() > 0 {
+            f.seek(SeekFrom::End(-1))?;
+            f.read_exact(&mut last)?;
+        }
+        if last != *b"\n" {
+            line.insert(0, '\n');
+        }
+        f.write_all(line.as_bytes())
     }
 
     /// Number of the newest entry.
@@ -179,6 +196,10 @@ pub fn minutes(seconds: f64) -> String {
 /// Only what a listener could notice: starts, stops and changes of level.
 pub fn changes(t: f64, before: Option<&ChannelStatus>, now: &ChannelStatus) -> Vec<Event> {
     let Some(before) = before else { return Vec::new() };
+    // While the BIOS has the fans, the numbers only say what the curve would do.
+    if !(before.in_charge && now.in_charge) {
+        return Vec::new();
+    }
     let event = |kind, text: String| Event { t, kind, channel: Some(now.name.clone()), text };
     let average = |verb: &str| {
         if now.effective_temp.is_nan() { String::new() } else { format!(": the average {verb} {:.1}°", now.effective_temp) }
@@ -240,6 +261,7 @@ mod tests {
             effective_temp: 52.04,
             output_percent: out,
             applied: true,
+            in_charge: true,
             target_percent: target,
             reason,
             reason_level: 0.0,
@@ -263,6 +285,10 @@ mod tests {
         assert_eq!(texts(&status(20.0, 20.0, R::None), &status(0.0, 20.0, R::StopProbe)), ["trial stop: the temperature is steady"]);
         assert!(texts(&status(20.0, 20.0, R::None), &status(20.0, 20.0, R::StepDownHold)).is_empty());
         assert!(texts(&status(20.0, 20.0, R::None), &status(60.0, 60.0, R::FixedSpeed)).is_empty());
+        // Paused: the curve would have started the fan, and nobody did.
+        let paused = |s: ChannelStatus| ChannelStatus { in_charge: false, ..s };
+        assert!(texts(&paused(off.clone()), &paused(status(20.0, 20.0, R::None))).is_empty());
+        assert!(texts(&paused(off), &status(20.0, 20.0, R::None)).is_empty(), "the BIOS had it, at some speed");
     }
 
     #[test]
@@ -277,9 +303,20 @@ mod tests {
         assert_eq!(j.last(), 5);
         assert_eq!(j.since(3).len(), 2);
         fs::OpenOptions::new().append(true).open(dir.join(FILE)).unwrap().write_all(b"{\"t\":9,\"ki").unwrap();
-        let j = Journal::open(&dir);
+        let mut j = Journal::open(&dir);
         assert_eq!(j.last(), 5);
         assert_eq!(read(&dir, 1.0, 3.0).len(), 3);
+        j.add(e(10.0));
+        assert_eq!(read(&dir, 9.0, 11.0), [e(10.0)], "the torn line does not swallow the next one");
+        // Without a file it goes on in memory, and says so once.
+        fs::remove_dir_all(&dir).unwrap();
+        j.add(e(11.0));
+        j.add(e(12.0));
+        let last: Vec<String> = j.since(6).into_iter().map(|(_, e)| e.text).collect();
+        assert!(last[0].contains("cannot be written") && last[1..] == ["event 11", "event 12"], "{last:?}");
+        fs::create_dir_all(&dir).unwrap();
+        j.add(e(13.0));
+        assert_eq!(read(&dir, 0.0, 20.0), [e(13.0)], "and on disk again when it can");
         let _ = fs::remove_dir_all(&dir);
     }
 

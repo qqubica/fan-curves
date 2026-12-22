@@ -3,8 +3,9 @@
 //! Binding the socket is also the check for a second daemon: it fails while
 //! one runs. That comes before anything touches the hardware.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use fan_core::journal::{self, Kind};
 use fan_core::proto::{Ack, JournalReply, Overrides, ProfileReply, Recent, Request};
@@ -39,16 +40,32 @@ pub fn bind() -> std::io::Result<Listener> {
     options(fan_core::ipc_socket_name().to_ns_name::<GenericNamespaced>()?).create_sync()
 }
 
+/// The window, the tray and a few commands: nobody needs more, and this
+/// process has administrator rights, so no client may use it up.
+const MOST_CLIENTS: usize = 40;
+/// A whole profile is about ten thousand characters.
+const LONGEST_REQUEST: u64 = 1024 * 1024;
+
 pub fn serve(listener: Listener, shared: Arc<Shared>) {
+    // Every connection holds a copy; the count says how many there are.
+    let clients = Arc::new(());
     for connection in listener.incoming() {
         // An error here must not become a loop that burns a core.
         let Ok(connection) = connection else {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
             continue;
         };
-        let shared = Arc::clone(&shared);
-        // A client that leaves is not an error.
-        std::thread::spawn(move || talk(connection, &shared));
+        if Arc::strong_count(&clients) > MOST_CLIENTS {
+            continue; // closes it
+        }
+        let (shared, client) = (Arc::clone(&shared), Arc::clone(&clients));
+        let talk = move || {
+            // A client that leaves is not an error.
+            let _ = talk(connection, &shared);
+            drop(client);
+        };
+        // Without a thread this client gets no answer; the next one may.
+        let _ = std::thread::Builder::new().name("client".into()).spawn(talk);
     }
 }
 
@@ -58,7 +75,8 @@ fn talk(connection: Stream, shared: &Shared) -> std::io::Result<()> {
     let mut line = String::new();
     loop {
         line.clear();
-        if receive.read_line(&mut line)? == 0 {
+        let n = receive.by_ref().take(LONGEST_REQUEST).read_line(&mut line)? as u64;
+        if n == 0 || n == LONGEST_REQUEST {
             return Ok(());
         }
         let mut answer = respond(&line, shared);
@@ -222,7 +240,7 @@ fn change_override(shared: &Shared, change: Change) -> Ack {
 
 /// The journal's words for an override that the stop guard ended or refused.
 pub fn guard_message(trip: &GuardTrip) -> String {
-    format!("{} ended: {} reached {:.1}° (stop guard)", trip.what, trip.channel, trip.temp_c)
+    format!("{} ended: {} reached {:.1}° (stop guard)", trip.what, trip.who, trip.temp_c)
 }
 
 #[cfg(windows)]
@@ -337,6 +355,22 @@ mod tests {
         assert_eq!(d.journal()[1], "preset: Performance");
         assert_eq!(d.ask(r#"{"cmd":"status"}"#)["profile_name"], "Performance");
         assert_eq!(d.ask(r#"{"cmd":"preset","name":"loud"}"#)["ok"], false);
+    }
+
+    #[test]
+    fn a_save_that_fails_is_tried_again() {
+        let d = daemon("save");
+        // Something of that name is in the way.
+        let path = d.dir.join("profile.json");
+        std::fs::create_dir_all(&path).unwrap();
+        d.ask(r#"{"cmd":"preset","name":"performance"}"#);
+        d.shared.save_if_due(true);
+        assert!(path.is_dir() && d.journal()[1].contains("could not be saved"));
+        d.shared.save_if_due(true); // still not; said once
+        std::fs::remove_dir(&path).unwrap();
+        d.shared.save_if_due(true); // as at the end of the daemon
+        assert_eq!(Profile::load(&path).profile.name, "Performance");
+        assert_eq!(d.journal()[2], "the profile is saved now");
     }
 
     #[test]

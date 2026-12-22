@@ -121,7 +121,7 @@ fn usual(ui: &mut Ui, app: &App, plot: Plot) {
         }
     }
     if let Some((temp, share, bar)) = told {
-        let days = (a.hours / 24.0).round().max(1.0);
+        let days = a.days.round().max(1.0);
         let share = if share < 0.01 { "less than 1%".into() } else { format!("{:.0}%", share * 100.0) };
         let tip = format!("The average was at {temp}° for {share} of the last {}.", if days < 2.0 { "day".into() } else { format!("{days:.0} days") });
         ui.tip(id(("usual", temp)), bar, &tip);
@@ -176,8 +176,9 @@ fn line(ui: &mut Ui, app: &App, plot: Plot, ch: &ChannelConfig, peak: Option<f32
     ui.p.polyline(&far, 1.6, WHITE.alpha(0.30), Dash::Solid);
     ui.p.polyline(&near, 2.0, STRONG, Dash::Solid);
     if let Some(peak) = peak {
-        let days = app.preview.as_ref().map_or(0.0, |a| (a.hours / 24.0).round());
-        let text = format!("not reached in {days:.0} days, highest {peak:.0}°");
+        let days = app.preview.as_ref().map_or(1.0, |a| a.days.round().max(1.0));
+        let since = if days < 2.0 { "a day".into() } else { format!("{days:.0} days") };
+        let text = format!("not reached in {since}, highest {peak:.0}°");
         let room = plot.r.right() - edge;
         if room > ui.p.width(&text, SMALL) + 24.0 {
             ui.p.line(pt(edge, plot.r.bottom() - 22.0), pt(edge, plot.r.bottom()), 1.0, WHITE.alpha(0.3), Dash::Solid);

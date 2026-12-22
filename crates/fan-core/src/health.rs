@@ -16,6 +16,8 @@ pub struct FanHealth {
     steady_since: Option<f64>,
     zero_since: Option<f64>,
     stuck: bool,
+    /// Said once, until it has been seen turning again.
+    told: bool,
 }
 
 /// Whether a speed is so far above the slowest one that the tachometer can
@@ -48,12 +50,13 @@ impl FanHealth {
         if rpm > 0.0 {
             if duty > 0.01 && is_clear(rpm, countable) && now - steady_since >= SETTLED_SECONDS {
                 self.turns_at = Some(self.turns_at.map_or(duty, |d| d.min(duty)));
+                self.told = false;
             }
             self.zero_since = None;
             self.stuck = false;
         } else if duty > 0.01 && self.turns_at.is_some_and(|d| duty >= d - 0.5) {
             let since = *self.zero_since.get_or_insert(now);
-            self.stuck = now - since >= STUCK_SECONDS;
+            self.stuck |= now - since >= STUCK_SECONDS;
         } else {
             self.zero_since = None;
             self.stuck = false;
@@ -62,14 +65,21 @@ impl FanHealth {
         self.stuck
     }
 
-    pub fn stuck(&self) -> bool {
-        self.stuck
+    /// Whether this standstill is news: true once, and again only after the
+    /// fan has turned in between.
+    pub fn is_news(&mut self) -> bool {
+        self.stuck && !std::mem::replace(&mut self.told, true)
     }
 
-    /// Start the minute again (after a push).
-    pub fn give_time(&mut self) {
+    /// Whether it has stood still for a whole minute since the last push.
+    pub fn wants_push(&self, now: f64) -> bool {
+        self.stuck && self.zero_since.is_some_and(|t| now - t >= STUCK_SECONDS)
+    }
+
+    /// It got a push: start the minute again. It counts as standing still
+    /// until it turns.
+    pub fn pushed(&mut self) {
         self.zero_since = None;
-        self.stuck = false;
     }
 }
 
@@ -124,6 +134,29 @@ mod tests {
     fn an_empty_header_is_never_a_fault() {
         let mut h = FanHealth::default();
         assert_eq!(run(&mut h, 0, 60.0, vec![0.0; 600]), None);
+    }
+
+    #[test]
+    fn a_dead_fan_is_news_once_and_gets_a_push_every_minute() {
+        let mut h = FanHealth::default();
+        run(&mut h, 0, 20.0, vec![560.0; 30]);
+        let (mut news, mut pushes, mut stuck) = (0, 0, 0);
+        for t in 30..930 {
+            stuck += u32::from(h.step(t.into(), Some(20.0), Some(0.0), Some(293.0)));
+            news += u32::from(h.is_news());
+            if h.wants_push(t.into()) {
+                pushes += 1;
+                h.pushed();
+            }
+        }
+        assert_eq!((news, stuck), (1, 840), "it shows all the time and is said once");
+        assert!((13..=15).contains(&pushes), "{pushes}");
+        // The curve stops it and asks again: still the same dead fan.
+        run(&mut h, 930, 0.0, vec![0.0; 100]);
+        assert!(run(&mut h, 1030, 20.0, vec![0.0; 100]).is_some() && !h.is_news());
+        // It turned in between: the next standstill is news.
+        run(&mut h, 1130, 20.0, vec![560.0; 30]);
+        assert!(run(&mut h, 1160, 20.0, vec![0.0; 100]).is_some() && h.is_news());
     }
 
     #[test]

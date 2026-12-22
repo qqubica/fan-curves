@@ -4,8 +4,9 @@
 //!
 //! Options: `channel N`, `tab response|fans|journal|checkup`, `range SECONDS`,
 //! `back SECONDS` (how far the history is scrolled back), `simple 1`,
-//! `scale 1.5`, `mouse X,Y`, `click X,Y`, `double X,Y`, `type TEXT`, `tabs N`
-//! (presses the key), `drag X,Y,X2,Y2` (keeps holding), `wait SECONDS`.
+//! `scale 1.5`, `mouse X,Y`, `click X,Y`, `double X,Y`, `type TEXT` (`<` is the
+//! Backspace key), `tabs N` (presses the key), `drag X,Y,X2,Y2` (keeps
+//! holding), `wait SECONDS`.
 
 use std::io;
 use std::sync::mpsc::channel;
@@ -112,8 +113,13 @@ pub fn take(args: &[String]) -> io::Result<()> {
     for _ in 0..tabs {
         rest(&mut app, &Input { keys: vec![Key::Tab], ..at(None) }, 0.01);
     }
-    if !typed.is_empty() {
-        rest(&mut app, &Input { typed, ..at(None) }, 0.01);
+    for c in typed.chars() {
+        let input = if c == '<' {
+            Input { keys: vec![Key::Backspace], ..at(None) }
+        } else {
+            Input { typed: c.into(), ..at(None) }
+        };
+        rest(&mut app, &input, 0.01);
     }
     if let [from, .., to] = drag[..] {
         rest(&mut app, &Input { pressed: true, ..at(Some(&from)) }, 0.01);

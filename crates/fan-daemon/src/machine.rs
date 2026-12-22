@@ -1,6 +1,9 @@
 //! The machine that the engine drives, behind one type.
 
+use std::time::Duration;
+
 use fan_core::backend::{ControlTruth, HardwareBackend, HwControl, HwSensor};
+use fan_core::journal::Kind;
 use fan_core::SimulatedBackend;
 
 /// Enum dispatch keeps `FanEngine<B>` static while the platform and the
@@ -40,7 +43,8 @@ impl HardwareBackend for Backend {
     fn read_control_rpm(&self, id: &str) -> Option<f64> { dispatch!(self, b => b.read_control_rpm(id)) }
     fn control_truth(&self, id: &str) -> Option<ControlTruth> { dispatch!(self, b => b.control_truth(id)) }
     fn after_resume(&mut self) { dispatch!(self, b => b.after_resume()) }
-    fn take_notes(&mut self) -> Vec<String> { dispatch!(self, b => b.take_notes()) }
+    fn take_notes(&mut self) -> Vec<(Kind, String)> { dispatch!(self, b => b.take_notes()) }
+    fn end(&mut self, patience: Duration) -> Vec<String> { dispatch!(self, b => b.end(patience)) }
     fn cpu_clock_ghz(&self) -> Option<f64> { dispatch!(self, b => b.cpu_clock_ghz()) }
     fn gpu_clock_ghz(&self) -> Option<f64> { dispatch!(self, b => b.gpu_clock_ghz()) }
 }
@@ -48,7 +52,7 @@ impl HardwareBackend for Backend {
 #[cfg(windows)]
 pub mod windows {
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::Instant;
 
     use super::*;
     use crate::cpuclock::CpuClock;
@@ -72,8 +76,10 @@ pub mod windows {
     }
 
     impl WindowsBackend {
+        /// For the one process that drives the fans.
         pub fn detect(firmware_record: &Path) -> std::io::Result<Self> {
-            let board = Nct6686Backend::detect(firmware_record)?;
+            let mut board = Nct6686Backend::detect(firmware_record)?;
+            board.take_charge();
             let mut gpu = GpuLink::start();
             // The first assignment wants to see the GPU's fans.
             gpu.wait_until_up(Duration::from_secs(5));
@@ -163,10 +169,20 @@ pub mod windows {
             self.gpu.after_resume();
         }
 
-        fn take_notes(&mut self) -> Vec<String> {
+        fn take_notes(&mut self) -> Vec<(Kind, String)> {
             let mut notes = self.board.take_notes();
             notes.extend(self.gpu.take_notes());
             notes
+        }
+
+        fn end(&mut self, patience: Duration) -> Vec<String> {
+            let start = Instant::now();
+            let mut left = self.board.end(patience);
+            let rest = patience.saturating_sub(start.elapsed()).max(Duration::from_secs(1));
+            if !self.gpu.end(rest) {
+                left.push("the GPU's fans".into());
+            }
+            left
         }
 
         fn cpu_clock_ghz(&self) -> Option<f64> {

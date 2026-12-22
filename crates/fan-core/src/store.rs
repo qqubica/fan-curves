@@ -20,8 +20,8 @@ use crate::clock;
 
 /// Ticks per chunk: ten minutes.
 pub const CHUNK_TICKS: usize = 600;
-/// Days of record that stay on disk.
-pub const KEEP_DAYS: i64 = 30;
+/// Days of record that stay on disk, beside today's.
+pub const KEEP_DAYS: usize = 30;
 
 const MAGIC: [u8; 4] = *b"FCH1";
 const EXTENSION: &str = "fch";
@@ -70,32 +70,32 @@ pub struct Recorder {
     pub on_disk: bool,
     /// The day file this session has written to (and so has checked).
     checked: Option<i64>,
-    /// The first failed write ends the recording for this session: a full
-    /// disk must never take the fans down.
-    failed: bool,
+    /// Why the last chunk is lost. A full disk must never take the fans down,
+    /// so the only answer to an error is to try again with the next chunk.
+    trouble: Option<String>,
 }
 
 impl Recorder {
     pub fn open(dir: PathBuf) -> Self {
-        let mut me = Self {
+        let _ = fs::create_dir_all(&dir);
+        Self {
             dir,
             start: 0.0,
             times: Vec::new(),
             columns: Vec::new(),
             on_disk: true,
             checked: None,
-            failed: false,
-        };
-        me.failed = fs::create_dir_all(&me.dir).is_err();
-        me
+            trouble: None,
+        }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    pub fn failed(&self) -> bool {
-        self.failed
+    /// Why the last chunk could not be written; None when it was.
+    pub fn trouble(&self) -> Option<&str> {
+        self.trouble.as_deref()
     }
 
     /// Record one tick. The cells must come in the same order every time;
@@ -110,7 +110,7 @@ impl Recorder {
         if !same || !steady {
             self.flush();
         } else if self.times.len() >= CHUNK_TICKS {
-            if self.on_disk && !self.failed {
+            if self.on_disk {
                 self.flush();
             } else if self.times.len() >= 2 * CHUNK_TICKS {
                 self.forget_oldest(CHUNK_TICKS);
@@ -148,11 +148,8 @@ impl Recorder {
         if self.times.is_empty() {
             return;
         }
-        if self.failed || !self.on_disk {
-            self.times.clear();
-            for c in &mut self.columns {
-                c.values.clear();
-            }
+        if !self.on_disk {
+            self.drop_waiting();
             return;
         }
         let day = day_of(self.start);
@@ -160,14 +157,19 @@ impl Recorder {
         let new_day = !path.exists();
         let bytes = encode(self.start, &self.times, &self.columns);
         let written = append(&path, &bytes, self.checked != Some(day));
-        self.checked = Some(day);
+        self.drop_waiting();
+        // After an error the file can end in half a chunk: look again then.
+        self.checked = written.is_ok().then_some(day);
+        self.trouble = written.err().map(|e| e.to_string());
+        if new_day {
+            prune(&self.dir);
+        }
+    }
+
+    fn drop_waiting(&mut self) {
         self.times.clear();
         for c in &mut self.columns {
             c.values.clear();
-        }
-        self.failed = written.is_err();
-        if new_day {
-            prune(&self.dir, day - KEEP_DAYS);
         }
     }
 
@@ -182,10 +184,7 @@ impl Recorder {
 
     /// Forget everything that was recorded.
     pub fn clear(&mut self) {
-        self.times.clear();
-        for c in &mut self.columns {
-            c.values.clear();
-        }
+        self.drop_waiting();
         for (_, path) in day_files(&self.dir) {
             let _ = fs::remove_file(path);
         }
@@ -221,6 +220,14 @@ impl Series {
 
     pub fn column(&self, name: &str) -> Option<&[f32]> {
         self.names.iter().position(|n| n == name).map(|i| &self.columns[i][..])
+    }
+
+    /// What a channel told its fans, in percent; NaN while the BIOS had them.
+    /// The columns "out" and "on" of the channel must be there.
+    pub fn duty(&self, channel: usize) -> Option<Vec<f32>> {
+        let out = self.column(&col::channel(channel, "out"))?;
+        let Some(on) = self.column(&col::channel(channel, "on")) else { return Some(out.to_vec()) };
+        Some(out.iter().zip(on).map(|(out, on)| if *on == 0.0 { f32::NAN } else { *out }).collect())
     }
 
     fn append<'a>(&mut self, start: f64, times: &[i32], columns: impl Iterator<Item = (&'a str, i32, &'a [i32])>) {
@@ -309,9 +316,10 @@ pub fn read(dir: &Path, from: f64, to: f64, want: impl Fn(&str) -> bool) -> Seri
                 break;
             }
             let Some(times) = head.times() else { continue };
-            let end = head.start + times.last().map_or(0.0, |t| f64::from(*t) / 10.0);
+            let at = |t: &i32| head.start + f64::from(*t) / 10.0;
             // A clock that was set back can repeat a stretch; the first wins.
-            if end < from || out.t.last().is_some_and(|last| *last >= head.start) {
+            let again = out.t.last().map_or(0, |last| times.partition_point(|t| at(t) <= *last));
+            if times.last().is_none_or(|t| at(t) < from) || again == times.len() {
                 continue;
             }
             let columns: Vec<(&str, i32, Vec<i32>)> = head
@@ -320,7 +328,7 @@ pub fn read(dir: &Path, from: f64, to: f64, want: impl Fn(&str) -> bool) -> Seri
                 .filter(|c| want(c.name))
                 .filter_map(|c| Some((c.name, c.scale, unpack(c.data, times.len())?)))
                 .collect();
-            out.append(head.start, &times, columns.iter().map(|(n, s, v)| (*n, *s, &v[..])));
+            out.append(head.start, &times[again..], columns.iter().map(|(n, s, v)| (*n, *s, &v[again..])));
         }
     }
     out.trim_before(from);
@@ -377,11 +385,13 @@ fn day_files(dir: &Path) -> Vec<(i64, PathBuf)> {
     out
 }
 
-fn prune(dir: &Path, oldest_day: i64) {
-    for (day, path) in day_files(dir) {
-        if day < oldest_day {
-            let _ = fs::remove_file(path);
-        }
+/// Keep the newest files. Counted and not compared with today: a clock that is
+/// a month ahead for a minute would otherwise delete everything.
+fn prune(dir: &Path) {
+    let files = day_files(dir);
+    let extra = files.len().saturating_sub(KEEP_DAYS + 1);
+    for (_, path) in files.into_iter().take(extra) {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -712,19 +722,52 @@ mod tests {
     }
 
     #[test]
-    fn old_days_are_pruned_and_clear_forgets_everything() {
+    fn a_clock_that_goes_back_a_little_costs_only_that() {
+        let dir = scratch("back");
+        let mut r = Recorder::open(dir.clone());
+        fill(&mut r, T0, 100);
+        fill(&mut r, T0 + 97.0, 100); // set back by three seconds
+        r.flush();
+        let all = read(&dir, T0, T0 + 1e6, |_| true);
+        assert_eq!(all.len(), 197);
+        assert!(all.t.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(all.column("r|fan").unwrap().len(), 197);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_month_stays_and_clear_forgets_everything() {
         let dir = scratch("prune");
         let mut r = Recorder::open(dir.clone());
-        fill(&mut r, T0 - 40.0 * 86_400.0, 5);
+        let day = |d: usize| T0 + d as f64 * 86_400.0;
+        for d in 0..35 {
+            fill(&mut r, day(d), 2);
+            r.flush();
+        }
+        assert_eq!(day_files(&dir).len(), KEEP_DAYS + 1);
+        assert!((oldest(&dir).unwrap() - day(4)).abs() < 1.0);
+        // The clock is wrong by half a year for a moment.
+        fill(&mut r, day(200), 2);
         r.flush();
-        fill(&mut r, T0 - 5.0 * 86_400.0, 5);
-        r.flush();
-        fill(&mut r, T0, 5);
-        r.flush();
-        assert_eq!(day_files(&dir).len(), 2);
-        assert!((oldest(&dir).unwrap() - (T0 - 5.0 * 86_400.0)).abs() < 1.0);
+        assert_eq!(day_files(&dir).len(), KEEP_DAYS + 1, "it costs one day and not all of them");
         r.clear();
         assert!(is_empty(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chunk_that_cannot_be_written_is_lost_and_the_next_one_is_not() {
+        let dir = scratch("trouble");
+        let mut r = Recorder::open(dir.clone());
+        fs::remove_dir_all(&dir).unwrap();
+        fill(&mut r, T0, 10);
+        r.flush();
+        assert!(r.trouble().is_some());
+        fs::create_dir_all(&dir).unwrap();
+        fill(&mut r, T0 + 600.0, 10);
+        r.flush();
+        assert!(r.trouble().is_none());
+        assert_eq!(read(&dir, T0, T0 + 1e6, |_| true).len(), 10);
         let _ = fs::remove_dir_all(&dir);
     }
 

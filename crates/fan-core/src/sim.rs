@@ -263,7 +263,7 @@ impl HardwareBackend for SimulatedBackend {
             ours: command.is_some_and(|c| f.place != Place::Gpu || c > 0.0),
             command,
             driven: command,
-            overwritten: 0,
+            ..Default::default()
         })
     }
 

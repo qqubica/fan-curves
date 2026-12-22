@@ -34,7 +34,7 @@ impl Link {
         let (theirs, also) = (Arc::clone(&fresh), tell.clone());
         std::thread::spawn(move || loop {
             let Err(e) = follow(&tell, &theirs);
-            tell(News::Down(explain(&e)));
+            tell(News::Down { why: explain(&e), orphaned: fan_core::client::fans_are_orphaned() });
             std::thread::sleep(Duration::from_millis(700));
         });
         std::thread::spawn(move || {
@@ -76,15 +76,11 @@ fn explain(e: &io::Error) -> String {
 
 /// The connection of the last command may be dead by now; a new one tells.
 fn carry(line: &mut Option<Client>, request: &Request) -> io::Result<Ack> {
-    if let Some(c) = line {
-        if let Ok(ack) = c.ask(request) {
-            return Ok(ack);
-        }
+    if let Some(ack) = line.as_mut().and_then(|c| c.ask(request).ok()) {
+        return Ok(ack);
     }
-    let mut c = Client::connect()?;
-    let ack = c.ask(request)?;
-    *line = Some(c);
-    Ok(ack)
+    *line = None;
+    line.insert(Client::connect()?).ask(request)
 }
 
 fn follow(tell: &impl Fn(News), fresh: &AtomicBool) -> io::Result<std::convert::Infallible> {
@@ -110,8 +106,9 @@ fn follow(tell: &impl Fn(News), fresh: &AtomicBool) -> io::Result<std::convert::
         }
         if s.journal != read {
             let j: JournalReply = c.ask(&Request::Journal { after: read })?;
+            let first = read == 0;
             read = s.journal;
-            tell(News::Journal(j.events));
+            tell(News::Journal { events: j.events, all: first });
         }
         if asked.elapsed() > INVENTORY_LIFE || fresh.load(Ordering::Relaxed) {
             asked = Instant::now();

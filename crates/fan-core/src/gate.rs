@@ -17,8 +17,9 @@ pub struct SpikeGate {
 pub const MAX_JUMP_C: f64 = 30.0;
 
 /// Outside this range a value is a dead input or an error code, not a
-/// temperature (boards report 0, 127 or -55 °C for a slot with no sensor).
-const PLAUSIBLE_C: std::ops::RangeInclusive<f64> = -40.0..=125.0;
+/// temperature: boards report 0, 127 or -55 °C for a slot with no sensor, a bus
+/// that answers nothing reads as -0.5, and a GPU says 0 while it wakes up.
+const PLAUSIBLE_C: std::ops::RangeInclusive<f64> = 0.5..=125.0;
 
 impl SpikeGate {
     /// The value to believe after this reading; None when there is none.
@@ -76,7 +77,9 @@ mod tests {
         assert_eq!(g.accept(Some(50.0)), Some(50.0));
         assert_eq!(g.accept(None), None);
         assert_eq!(g.accept(Some(f64::NAN)), None);
-        assert_eq!(g.accept(Some(127.0)), None);
+        for dead in [127.0, 0.0, -0.5, -55.0] {
+            assert_eq!(g.accept(Some(dead)), None, "{dead}");
+        }
         // After a gap the old value no longer counts.
         assert_eq!(g.accept(Some(95.0)), Some(95.0));
     }

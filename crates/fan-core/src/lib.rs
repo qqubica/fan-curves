@@ -12,9 +12,11 @@ pub mod calm;
 pub mod client;
 pub mod clock;
 pub mod controller;
+pub mod cooling;
 pub mod curve;
 pub mod engine;
 pub mod filter;
+pub mod firmware;
 pub mod gate;
 pub mod guard;
 pub mod health;
@@ -44,6 +46,19 @@ pub use controller::{ChannelController, Decision};
 pub fn ipc_socket_name() -> String {
     std::env::var("FAN_CURVES_SOCKET").unwrap_or_else(|_| "fan-curves-daemon.sock".into())
 }
+
+/// Where the profile, the history and everything else on disk is:
+/// `%AppData%\FanCurves` on Windows, `$XDG_CONFIG_HOME/FanCurves` (or
+/// `~/.config/FanCurves`) elsewhere.
+pub fn config_dir() -> std::path::PathBuf {
+    let var = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
+    #[cfg(windows)]
+    let base = var("APPDATA");
+    #[cfg(not(windows))]
+    let base = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")));
+    base.unwrap_or_else(|| ".".into()).join("FanCurves")
+}
+
 pub use curve::{CurvePoint, FanCurve};
 pub use engine::{
     ChannelStatus, DieTemps, FanEngine, FixedUntil, GuardTrip, OutputReason, STOP_ALL_MAX_TEMP_C,

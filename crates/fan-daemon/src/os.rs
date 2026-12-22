@@ -55,6 +55,8 @@ const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMSUSPEND: usize = 0x4;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 const HIGH_PRIORITY_CLASS: u32 = 0x80;
+const SM_SHUTTINGDOWN: i32 = 0x2000;
+const HANDLE_FLAG_INHERIT: u32 = 1;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -76,6 +78,7 @@ unsafe extern "system" {
     fn DefWindowProcW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn GetSystemMetrics(index: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -85,6 +88,8 @@ unsafe extern "system" {
     fn SetPriorityClass(process: isize, class: u32) -> i32;
     fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     fn SetProcessShutdownParameters(level: u32, flags: u32) -> i32;
+    fn GetStdHandle(which: u32) -> isize;
+    fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
 }
 
 fn tell(event: Event) {
@@ -165,6 +170,22 @@ pub fn leave_interrupts_to_the_parent() {
 /// without a single tick.
 pub fn raise_priority() {
     unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+}
+
+/// Whether Windows ends the session right now.
+pub fn session_is_ending() -> bool {
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+/// The pipes to the parent are for this process alone. A child would inherit
+/// them, and the parent could not see the end of this process while that child
+/// lives on.
+pub fn keep_the_pipes_to_myself() {
+    const STDIN: u32 = -10i32 as u32;
+    const STDOUT: u32 = -11i32 as u32;
+    for which in [STDIN, STDOUT] {
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 /// When the session ends, Windows closes the processes one after the other.

@@ -5,11 +5,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
+use fan_core::cooling::Cooling;
 use fan_core::insight::{self, Facts, Finding};
 use fan_core::proto::{Inventory, Recent};
-use fan_core::store::{self, col};
-use fan_core::whatif::{self, Cooling, Recorded, Stats};
-use fan_core::{ChannelConfig, DieTemps, Profile};
+use fan_core::store;
+use fan_core::whatif::{self, Recorded, Stats};
+use fan_core::{DieTemps, Profile};
 
 use crate::app::News;
 use crate::history::{Coarse, History};
@@ -31,12 +32,24 @@ pub struct Question {
     /// Settings to compare with them.
     pub changed: Option<Profile>,
     pub inventory: Inventory,
+    /// Counts how often the history was deleted: what is known from before is
+    /// no answer any more.
+    pub era: u32,
+}
+
+impl Question {
+    /// The sensors and fans that count are the newest ones.
+    fn newest(&self) -> &Profile {
+        self.changed.as_ref().unwrap_or(&self.settled)
+    }
 }
 
 pub struct Answer {
     pub channel: usize,
-    /// Hours of record behind it.
+    pub era: u32,
+    /// Hours of record behind it, and the days from the first to the last.
     pub hours: f64,
+    pub days: f64,
     pub settled: Stats,
     pub changed: Option<Stats>,
     /// The run of the changed settings.
@@ -45,6 +58,8 @@ pub struct Answer {
     /// the settled settings.
     pub usual: Vec<f32>,
     pub peak: f32,
+    /// False when the record does not tell how well these fans cool.
+    pub measured: bool,
 }
 
 pub struct Ghost {
@@ -131,7 +146,7 @@ pub fn checkup(dir: &Path, profile: &Profile, inventory: &Inventory, dies: DieTe
 
 /// The recorded week of one channel, and the run of its settled settings.
 struct Week {
-    key: (PathBuf, usize, Vec<String>, Vec<String>),
+    key: (u32, PathBuf, usize, Vec<String>, Vec<String>),
     read_at: f64,
     record: Recorded,
     t: Arc<Vec<f64>>,
@@ -140,35 +155,17 @@ struct Week {
 }
 
 impl Week {
-    fn read(q: &Question, ch: &ChannelConfig, now: f64) -> Option<Self> {
-        let i = q.channel;
-        let mut names = vec![col::channel(i, "raw"), col::channel(i, "out")];
-        names.extend(ch.sensor_ids.iter().map(|id| col::temp(id)));
-        names.extend(ch.control_ids.iter().map(|id| col::rpm(id)));
+    fn read(q: &Question, now: f64) -> Option<Self> {
+        let (i, newest) = (q.channel, q.newest());
+        let ch = newest.channels.get(i)?;
+        let names = Recorded::columns(newest, i);
         let s = store::read(&q.dir, now - PREVIEW_SECONDS, now + 60.0, |n| names.iter().any(|w| w == n));
-        let out = s.column(&names[1])?;
-        // The sensors as they are assigned NOW; what the channel saw at the
-        // time stands in where they were not recorded.
-        let mut temp = vec![f32::NAN; s.len()];
-        for id in &ch.sensor_ids {
-            let highest = |(all, one): (&mut f32, &f32)| *all = all.max(*one);
-            s.column(&col::temp(id)).into_iter().for_each(|c| temp.iter_mut().zip(c).for_each(highest));
-        }
-        if let Some(raw) = s.column(&names[0]) {
-            temp.iter_mut().zip(raw).filter(|(t, _)| t.is_nan()).for_each(|(t, raw)| *t = *raw);
-        }
-        let mut rpm = vec![f32::NAN; s.len()];
-        for c in ch.control_ids.iter().filter_map(|id| s.column(&col::rpm(id))) {
-            rpm.iter_mut().zip(c).for_each(|(all, one)| *all = all.max(*one));
-        }
-        let min = |c: &fan_core::ControlInfo| c.min_percent.filter(|_| ch.control_ids.contains(&c.id));
-        let min = q.inventory.controls.iter().filter_map(min).fold(0.0, f64::max);
-        let record = Recorded::new(s.t.clone(), temp, out, &rpm, min);
+        let (record, cooling) = Recorded::read(&s, newest, i, &q.inventory.controls)?;
         Some(Self {
-            key: (q.dir.clone(), i, ch.sensor_ids.clone(), ch.control_ids.clone()),
+            key: (q.era, q.dir.clone(), i, ch.sensor_ids.clone(), ch.control_ids.clone()),
             read_at: now,
             t: Arc::new(s.t),
-            cooling: Cooling::fit(&record),
+            cooling,
             record,
             settled: None,
         })
@@ -178,11 +175,10 @@ impl Week {
 fn answer(q: &Question, memory: &mut Option<Week>, now: f64) -> Option<Answer> {
     let ch = q.settled.channels.get(q.channel)?;
     let changed = q.changed.as_ref().and_then(|p| p.channels.get(q.channel).map(|ch| (ch, p)));
-    // The sensors that count are the newest ones.
-    let newest = changed.map_or(ch, |(ch, _)| ch);
-    let key = (q.dir.clone(), q.channel, newest.sensor_ids.clone(), newest.control_ids.clone());
+    let newest = q.newest().channels.get(q.channel)?;
+    let key = (q.era, q.dir.clone(), q.channel, newest.sensor_ids.clone(), newest.control_ids.clone());
     if memory.as_ref().is_none_or(|w| w.key != key || now - w.read_at > REFRESH_SECONDS) {
-        *memory = Week::read(q, newest, now);
+        *memory = Week::read(q, now);
     }
     let week = memory.as_mut()?;
     let settings = serde_json::to_string(&(ch, app_part(&q.settled))).unwrap_or_default();
@@ -201,12 +197,15 @@ fn answer(q: &Question, memory: &mut Option<Week>, now: f64) -> Option<Answer> {
     let run = changed.map(|(ch, app)| whatif::replay(&week.record, &week.cooling, ch, app));
     Some(Answer {
         channel: q.channel,
+        era: q.era,
         hours: settled.hours,
+        days: week.t.last().zip(week.t.first()).map_or(0.0, |(b, a)| (b - a) / 86_400.0),
         settled,
         changed: run.as_ref().map(|r| r.stats),
         ghost: run.map(|r| Ghost { t: Arc::clone(&week.t), temp: r.temp, out: r.out }),
         usual,
         peak,
+        measured: week.cooling.measured,
     })
 }
 

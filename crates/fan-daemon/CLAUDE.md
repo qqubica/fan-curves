@@ -16,21 +16,34 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   crashes or hangs, the guardian gives the headers back and starts it again
   (after 2 s, then 4 s, up to a minute, for ever).
 - The engine beats every 5 s on its standard output; three waits of 8 s without
-  a beat are a hang. `bye <code>` says that it gave everything back itself. **A
+  a beat are a hang (ten before the first beat, because the GPU driver can be
+  late). `bye <code>` says that it gave everything back itself. **A
   process that ends without `bye` has crashed, whatever its exit code**: Task
   Manager ends a process with code 1.
 - Each child ends in good order when its parent's end of the pipe closes, so
   nothing outlives anything. The GPU host then returns the fans to the driver.
-- A paused engine that crashes comes back paused.
+- **What was not given back stays owed.** The guardian tries every 5 s while it
+  waits for the next start, and stays up to two minutes at its own end. The
+  journal says that the BIOS has the fans only when it has them.
+- **`fan-daemon.stop` beside the program asks the guardian to end** (it deletes the
+  file). The installer has no administrator rights and cannot end it otherwise
+  when the engine crashes at every start and answers nobody.
+- A paused engine that crashes comes back paused. An engine that ended because
+  the PC shuts down starts again when the shutdown is cancelled.
 - `--sim`, `--verbose`, `--ticks` and `--no-apply` run without a guardian;
   `--sim --guard` tries the guardian out. On Linux the service manager is the
   guardian.
+- **Exit codes**: 0 it was asked to end, 2 wrong arguments, 4 another daemon runs or
+  the hardware is not there. `start-daemon.vbs` takes these three as final. 1 is a
+  command that failed, and what Task Manager gives to a process that it ends, so
+  the daemon itself never uses it. 3 and 5 are between the engine and the guardian.
 - **The socket is bound before anything touches the hardware**, so a second
   daemon can never write to a fan.
 - `firmware.json` holds what the BIOS had in each header for as long as this
   program has it. Without it a restart after a crash would take our own last
   duty for the BIOS's and "give back" a frozen fan. It is written before the
-  first write to the chip, belongs to one boot, and goes away with the headers.
+  first write to the chip, belongs to one boot, and goes away with the headers
+  (`fan_core::firmware`; the window and the tray read it too).
 - `os.rs`: the hidden top-level window that hears sleep, wake-up and shutdown
   (a message-only window does not get those). On shutdown the engine gives the
   fans back before Windows ends it. High priority class: the log of 2026-12-21
@@ -39,16 +52,18 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
 ## The daemon
 
 - `fan-daemon --help` lists the commands. `--journal [HOURS]` prints what happened, `--export [HOURS]` the
-  history as CSV. The self-tests refuse to run beside a daemon.
+  history as CSV. The self-tests bind the socket first, so they cannot run beside a daemon.
 - **`--check`** (`check.rs`) asks a running daemon whether it really drives the fans and believes the chip, not
-  the daemon: every command is compared with what was read back. The installer keeps an update only when it
-  passes. A fan that stands still does not fail it; that is a matter of the fan.
+  the daemon: for twelve ticks in a row every command must be what was read back, and every output must follow it.
+  The installer keeps an update only when it passes. A fan that stands still does not fail it; that is a matter
+  of the fan.
 - Without `--sim` a daemon that finds no hardware ends; it never falls back to
   a simulation. It needs the motherboard; the GPU may come later or not at all.
 - **IPC**: local socket `fan-curves-daemon.sock` (named pipe on Windows), one
   JSON line per request and per answer. All types are in `fan_core::proto`.
   `status` with `after` waits for the next state (3 s at most), so a client
-  shows each tick the moment it exists and polls nothing.
+  shows each tick the moment it exists and polls nothing. At most 40 clients, and
+  1 MB for a request: a client that goes mad must not take the engine along.
 - **Read-only commands never take the engine lock.** They answer from
   `Shared::view`, which every tick and every command republishes. Lock order:
   engine, record, view (`docs/lessons/ipc-reads-never-wait-for-the-tick.md`).
@@ -92,14 +107,19 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   temps `0x100+2i`, what each slot measures `0x1A0+i`, tach `0x140+2i`, duty
   `0x160+i`. A PWM write is `0xA01=0x80 → 50 ms → set bit i in 0xA00 →
   0xA28+i=duty → 0xA01=0x40 → 50 ms`.
-- **One config phase carries every header of a tick**, and an unchanged duty is
-  not written at all. One phase per header, as before, cost 600 ms of every
-  second. If a board takes only one header per phase, the read-back shows it
-  and the driver changes to that by itself.
+- **One config phase carries every header that is driven in a tick**, and an
+  unchanged duty is not written at all. One phase per header, as before, cost
+  600 ms of every second. If a board takes only one header per phase, the
+  read-back shows it, and after the third proof the driver does the same.
+- **Every hand-back has a phase of its own**, the way that has worked on this board
+  since the first generation: it is rare, and nothing after it would notice a
+  mistake.
 - **Everything is read back, every tick.** `0xA28+i` is the COMMAND byte and the
   proof a write landed; `0x160+i` is the EC's actual output duty and
   legitimately reads 0 on a header with nothing attached. A command that
-  something else changed is set again and reported.
+  something else changed is set again and reported. A command that landed while
+  the **output** does not follow for 8 ticks is `astray`: reported once and written
+  again alone, less and less often.
 - A header counts as lost only after three misses in a row: when the bus is
   busy for a tick, the chip still holds our last duty. A reading older than 5 s
   is no reading.
@@ -113,13 +133,18 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   CCDs `0x59B08+4n` (&0xFFF ×0.125 −305).
 - **Bus mutexes** `Global\Access_ISABUS.HTP.Method` and `Global\Access_PCI`
   are held around every sequence. A busy bus SKIPS the operation (never write
-  unlocked), except handback, which waits 1 s and stays owed until it lands.
+  unlocked), except handback, which waits 1 s and stays owed until it lands. The
+  more ticks were skipped, the longer the next one waits (20 to 600 ms).
+- Without the module for the AMD registers, the board's own slot for the CPU
+  stands in as the CPU's die, so the guards still see it.
 - **Tach floor**: the NCT6686D counts one turn in at most 2048 × 100 µs, so it
   reads 0 rpm below 293. A zero proves a stopped fan only when the expected
   speed is well above that (`docs/lessons/zero-rpm-is-not-a-standstill.md`).
-- **The protocol is tested against a fake chip** (`nct6686.rs`, `FakeEc`): failing
-  port accesses, a chip that takes one header per phase, a crash in between.
-  Extend that before you change a sequence.
+- **The protocol is tested against a fake chip** (`nct6686.rs`, `FakeEc`): port
+  accesses that fail once, three times or for ever at every place of a sequence,
+  a chip that takes or acts on one header per phase, a crash in between.
+  Extend that before you change a sequence, and break your change on purpose to
+  see that a test notices.
 - `fan-daemon --selftest-write 7 40` (elevated, no daemon running; header 7 has
   no fan and is in no channel) drives one header and prints the whole chip
   before, after and after restore. `--probe` prints the same without a write.
@@ -133,7 +158,9 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   driver's own policy owns zero-rpm idle. It is not in a hurry: this card's fans
   can keep turning at 29 °C. **A positive target is sent as at least the card's own
   minimum** (30 % here): below it the fans turn no slower, and some starts fail (12 of
-  415 from a standstill in the recorded week, with the fans standing for hours). The policy
+  415 from a standstill in the recorded week, with the fans standing for hours).
+  When the helper dies with fans at a fixed speed, it is started again within
+  15 s, and the journal says that they may stand at that speed. The policy
   (`nvmlDeviceGetFanControlPolicy_v2`) is read back every tick, because a driver
   reset takes the fans without a word.
   `fan-daemon --selftest-gpu 0 50` is the bounded write test.

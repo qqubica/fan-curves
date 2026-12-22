@@ -40,25 +40,8 @@ pub fn unix_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// `%AppData%\FanCurves` on Windows, `$XDG_CONFIG_HOME/FanCurves` (or
-/// `~/.config/FanCurves`) elsewhere.
-pub fn config_dir() -> PathBuf {
-    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    #[cfg(windows)]
-    let base = var("APPDATA");
-    #[cfg(not(windows))]
-    let base = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")));
-    base.unwrap_or_else(|| PathBuf::from(".")).join("FanCurves")
-}
-
 pub fn history_dir(config: &Path) -> PathBuf {
     config.join("history")
-}
-
-/// The firmware's own fan settings, while this program has the fans.
-#[cfg(windows)]
-pub fn firmware_record(config: &Path) -> PathBuf {
-    config.join("firmware.json")
 }
 
 /// A simulation leaves nothing behind.
@@ -74,7 +57,7 @@ impl Drop for Scratch {
 
 pub fn run(options: &Options) -> i32 {
     let code = match start(options) {
-        Ok(()) => exit::DONE,
+        Ok(code) => code,
         Err(refusal) => {
             eprintln!("{}", refusal.why);
             refusal.code
@@ -98,7 +81,8 @@ fn hardware(options: &Options) -> Result<Backend, Refusal> {
     }
     #[cfg(windows)]
     {
-        crate::machine::windows::WindowsBackend::detect(&firmware_record(&config_dir()))
+        let record = fan_core::firmware::Record::path_in(&fan_core::config_dir());
+        crate::machine::windows::WindowsBackend::detect(&record)
             .map(|b| Backend::Windows(Box::new(b)))
             .map_err(|e| {
                 let denied = e.kind() == std::io::ErrorKind::PermissionDenied;
@@ -123,7 +107,8 @@ fn hardware(options: &Options) -> Result<Backend, Refusal> {
     Err(Refusal { code: exit::REFUSED, why: "no hardware support on this system; use --sim".into() })
 }
 
-fn start(options: &Options) -> Result<(), Refusal> {
+/// Runs until somebody ends it. Returns the exit code.
+fn start(options: &Options) -> Result<i32, Refusal> {
     // Before anything touches the hardware: two controllers on the same fans
     // undo each other's work.
     let listener = ipc::bind().map_err(|e| Refusal {
@@ -134,21 +119,26 @@ fn start(options: &Options) -> Result<(), Refusal> {
     {
         crate::os::raise_priority();
         crate::os::close_first(true);
+        if options.guarded {
+            crate::os::keep_the_pipes_to_myself();
+        }
     }
-    let config = config_dir();
+    let config = fan_core::config_dir();
     let mut hw = hardware(options)?;
     let real = !hw.is_simulated();
 
     // A simulation runs on the built-in profile and saves nothing, unless
     // `--profile` names a file of its own: its sensors mean nothing to the
     // real machine.
-    let read_only = !real && options.profile.is_none();
+    let mut read_only = !real && options.profile.is_none();
     let profile_path = options.profile.clone().unwrap_or_else(|| config.join("profile.json"));
     let loaded = if read_only { None } else { Some(Profile::load(&profile_path)) };
     let trouble = loaded.as_ref().and_then(|l| l.note.clone());
+    // Another program holds the file: what runs now must not replace it.
+    read_only |= loaded.as_ref().is_some_and(|l| l.locked);
     let mut profile = loaded.map_or_else(Profile::mac_book_like, |l| l.profile);
     let saved = profile.clone();
-    hw.update(); // assignments want to see plausible readings
+    assign::wait_for_readings(&mut hw, &profile);
     let assigned = assign::auto_assign(&mut profile, &hw);
 
     let scratch = Scratch((!real).then(|| std::env::temp_dir().join(format!("fan-curves-sim-{}", std::process::id()))));
@@ -169,11 +159,10 @@ fn start(options: &Options) -> Result<(), Refusal> {
     if let Some(trouble) = trouble {
         record.event(unix_now(), Kind::Fault, trouble);
     }
-    #[cfg(windows)]
-    let autostart = AutostartCache::checked(real && crate::autostart::installed());
-    #[cfg(not(windows))]
-    let autostart = AutostartCache::checked(false);
+    // Windows is asked in the background: the Task Scheduler may take its time.
+    let autostart = if real { AutostartCache::default() } else { AutostartCache::checked(false) };
     let shared = Arc::new(Shared::new(engine, record, profile_path, read_only, autostart, saved));
+    shared.autostart();
     if assigned {
         shared.change_profile(|_| {});
     }
@@ -191,11 +180,15 @@ fn start(options: &Options) -> Result<(), Refusal> {
     drop(scratch);
     shared.end();
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) if shared.stop_reason() == Some(SESSION_END) => Ok(exit::SESSION_ENDS),
+        Ok(()) => Ok(exit::DONE),
         // The guardian takes it from here.
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
+
+/// Why the engine stops when Windows shuts down or the person signs out.
+const SESSION_END: &str = "the session ends";
 
 fn tick_until_stopped(shared: &Shared, options: &Options, past: f64) {
     let mut jitter = Rng::new(SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| u64::from(d.subsec_nanos()) | 1));
@@ -259,20 +252,28 @@ fn tick(shared: &Shared, now: f64, verbose: bool) {
 
 /// Every way out of the engine leads through here.
 fn give_back(shared: &Shared) {
+    shared.stop("it failed"); // unless there is a reason already
+    let why = shared.stop_reason().unwrap_or_default();
+    // Windows does not wait long for a program that it closes.
+    let patience = Duration::from_secs(if why == SESSION_END { 3 } else { 10 });
     // A panic can have left the locks poisoned; the fans go back all the same.
     let mut engine = shared.engine.lock().unwrap_or_else(PoisonError::into_inner);
-    engine.stop_applying();
-    for _ in 0..3 {
-        engine.backend_mut().commit(); // what a busy bus left undone
-    }
+    let left = engine.end(patience);
     let notes = engine.take_notes();
-    drop(engine);
+    // This lock is never given back: a command that waits for it would take
+    // the fans once more, with nobody left to watch them.
+    std::mem::forget(engine);
     if let Ok(mut record) = shared.record.lock() {
         for (kind, note) in notes {
             record.event(unix_now(), kind, note);
         }
-        let why = shared.stop_reason().unwrap_or("it failed");
-        record.event(unix_now(), Kind::System, format!("fan control ended ({why}); the BIOS drives the fans"));
+        if left.is_empty() {
+            record.event(unix_now(), Kind::System, format!("fan control ended ({why}); the BIOS drives the fans"));
+        } else {
+            // The guardian goes on trying.
+            let text = format!("fan control ended ({why}), and the BIOS has NOT got back yet: {}", left.join(", "));
+            record.event(unix_now(), Kind::Fault, text);
+        }
         record.flush();
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shared.save_if_due(true)));
@@ -285,7 +286,7 @@ fn listen_to_the_system(shared: &Arc<Shared>, options: &Options) {
     os::watch(move |event| match event {
         Os::Interrupt => theirs.stop("Ctrl+C"),
         Os::SessionEnd => {
-            theirs.stop("the session ends");
+            theirs.stop(SESSION_END);
             theirs.wait_for_the_end(Duration::from_secs(4));
         }
         Os::Suspend => {

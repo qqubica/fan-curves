@@ -33,13 +33,15 @@ command line.
 - **What was clicked stays clicked until the daemon has answered.** Its reports can be older than the click: `unanswered` (all-fans
   commands) and `unconfirmed` (profile edits) hold them back. A refused edit is taken back.
 - **A drag edits a draft; only letting go sends it.** One drag is one request and one step of undo. The slider for all fans works
-  the same way.
+  the same way. A window that is minimised in the middle of a drag drops the draft.
+- **Reports of the profile can arrive out of order**; an older revision is ignored (`ProfileReply::revision`).
+- When the daemon is gone, the live numbers go too. `Link::Down` knows whether the BIOS has the fans or nobody (`orphaned`).
 - **The selected channel never follows an empty reply** (`docs/lessons/json-nan-is-null.md`).
 - **A channel keeps at least one sensor that exists.** Without one it gives its fans away.
 - One window per socket: a second start brings the first one to the front and ends. `--sim` starts a simulated daemon of its own
   on a socket of its own.
 - Undo covers every edit of the profile: curves, sliders, switches, assignments, names, presets, and the fixes of the checkup. A
-  change by another client empties it.
+  change by another client empties it. Every edit goes through `App::edit`, which also renames a tuned profile to "Custom".
 
 ## Design
 
@@ -54,7 +56,8 @@ command line.
 - **One scale per picture.** Temperature, speed and clocks are three lanes over one time axis, never three scales in one plot. Lines
   differ by width and dash, not by color.
 - **Dragging shows the consequences**: the old curve as a ghost, the four numbers as "before → after", and the changed run over the
-  recorded one in the history. It stays for 45 s after the hand has let go.
+  recorded one in the history. It stays for 45 s after the hand has let go. "~" before a number means that the record does not tell
+  how well these fans cool (`Answer::measured`).
 - Sentences explain, in tooltips; the panel itself has names and numbers only. A group that is off is dim and can still be set.
 - Text says what is, in the words of the person: "a fan stands still", "the curves drive the fans". `journal::why` has the reasons.
 - **One size per mode** (`view::size`: 1336 × 868, simple 1024 × 724), no resizing. Developer mode is the default, and the window
@@ -70,7 +73,8 @@ command line.
 - **History**: 10 minutes to 30 days. The last 26 hours are in memory tick by tick; the month in cells of one minute, read when it is
   first needed. Wheel moves by a tenth, with Shift by a whole view, with Ctrl it zooms around the pointer; drag moves; double-click or
   "Back to now" returns. The pointer shows the values and what the journal says about that moment. Holes are holes: a gap longer than
-  ten seconds is never drawn as a line or as a stop.
+  ten seconds is never drawn as a line or as a stop, and a time in which the BIOS had the fans is a hole in the speed. The time axis
+  follows the clock of the wall over a change between summer and winter time.
 - **Reaction** (tab): the knobs of the channel, then the groups with a switch. The ranges are in `panel.rs`; a test holds them
   against `Profile::sanitize`.
 - **Fans** (tab): sensors and fans with live values, who drives what, names (double-click), and "identify": five seconds at full
@@ -85,7 +89,7 @@ fan-ui --sim --picture out.png channel 2 range 21600 tab checkup drag 573,371,61
 ```
 
 draws the real window into a file, without a window, and works while the screen is off. The options are at the top of
-`win/picture.rs` (also `mouse`, `click`, `double`, `type`, `tabs`, `scale`, `simple`). The tests in `view/mod.rs` use the window like
+`win/picture.rs` (also `mouse`, `click`, `double`, `type` with `<` for Backspace, `tabs`, `scale`, `simple`). The tests in `view/mod.rs` use the window like
 a person: they look for a word on the screen and click it. Add to them when you add something that can be clicked.
 
 ## Traps

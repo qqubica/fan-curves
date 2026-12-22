@@ -400,41 +400,60 @@ impl Profile {
     fn read(path: &Path) -> Result<Self, ReadError> {
         let text = std::fs::read_to_string(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => ReadError::Missing,
-            _ => ReadError::Unreadable(e.to_string()),
+            std::io::ErrorKind::InvalidData => ReadError::Damaged(e.to_string()),
+            _ => ReadError::Locked(e.to_string()),
         })?;
         let mut p: Profile = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|e| ReadError::Unreadable(e.to_string()))?;
+            .map_err(|e| ReadError::Damaged(e.to_string()))?;
         if p.channels.is_empty() {
-            return Err(ReadError::Unreadable("it has no channels".into()));
+            return Err(ReadError::Damaged("it has no channels".into()));
         }
         p.sanitize();
         Ok(p)
     }
 
-    /// Load `profile.json`. A file that cannot be read is moved aside, never
-    /// written over, and the copy of the last good save takes its place; only
-    /// without that copy does the default preset start. The curves and the
-    /// manual header assignments of a user do not come back by themselves.
+    /// Load `profile.json`. A damaged file is moved aside, never written over,
+    /// and the copy of the last good save takes its place; only without that
+    /// copy does the default preset start. The curves and the manual header
+    /// assignments of a user do not come back by themselves.
+    ///
+    /// A file that another program holds (a backup, a virus scanner) is not
+    /// damaged. It gets a few seconds, and if that is not enough, a stand-in
+    /// runs and is never saved over it.
     pub fn load(path: &Path) -> Loaded {
-        let why = match Self::read(path) {
-            Ok(profile) => return Loaded { profile, note: None },
-            Err(ReadError::Missing) => None,
-            Err(ReadError::Unreadable(why)) => Some(why),
+        Self::load_within(path, std::time::Duration::from_secs(5))
+    }
+
+    fn load_within(path: &Path, patience: std::time::Duration) -> Loaded {
+        let start = std::time::Instant::now();
+        let read = loop {
+            match Self::read(path) {
+                Err(ReadError::Locked(_)) if start.elapsed() < patience => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                done => break done,
+            }
         };
-        let mut note = why.map(|why| {
-            let aside = path.with_extension("damaged.json");
-            let kept = std::fs::rename(path, &aside).is_ok();
-            format!(
-                "the profile could not be read ({why}){}",
-                if kept { format!("; it is kept as {}", aside.display()) } else { String::new() }
-            )
-        });
-        if let Ok(profile) = Self::read(&backup_path(path)) {
+        let (mut note, locked) = match read {
+            Ok(profile) => return Loaded { profile, note: None, locked: false },
+            Err(ReadError::Missing) => (None, false),
+            Err(ReadError::Locked(why)) => {
+                let note = format!("the profile cannot be opened ({why}); changes are not saved until the next start");
+                (Some(note), true)
+            }
+            Err(ReadError::Damaged(why)) => {
+                let aside = path.with_extension("damaged.json");
+                let kept = std::fs::rename(path, &aside).is_ok();
+                let kept = if kept { format!("; it is kept as {}", aside.display()) } else { String::new() };
+                (Some(format!("the profile could not be read ({why}){kept}")), false)
+            }
+        };
+        let profile = Self::read(&backup_path(path)).ok();
+        if profile.is_some() {
             let what = "the last good copy of the profile is in use";
             note = Some(note.map_or(what.to_string(), |n| format!("{n}; {what}")));
-            return Loaded { profile, note };
         }
-        Loaded { profile: Self::mac_book_like(), note }
+        Loaded { profile: profile.unwrap_or_else(Self::mac_book_like), note, locked }
     }
 
     /// Write the profile as pretty JSON. The new text goes to a file of its
@@ -550,11 +569,16 @@ impl Profile {
 pub struct Loaded {
     pub profile: Profile,
     pub note: Option<String>,
+    /// The real file is there and could not be opened: this profile stands in
+    /// for it and must not be saved over it.
+    pub locked: bool,
 }
 
 enum ReadError {
     Missing,
-    Unreadable(String),
+    /// It is there, and another program does not let go of it.
+    Locked(String),
+    Damaged(String),
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -784,6 +808,36 @@ mod tests {
         // The next save must not make a backup out of anything damaged.
         loaded.profile.save(&path).unwrap();
         assert!(Profile::load(&path).note.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_profile_that_is_in_use_is_waited_for_and_never_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        let dir = scratch("locked");
+        let path = dir.join("profile.json");
+        let mut p = Profile::mac_book_like();
+        p.channels[0].averaging_seconds = 70.0;
+        p.save(&path).unwrap();
+        // Another program has it open and shares it with nobody.
+        let open = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let held = open();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(held);
+            });
+            let loaded = Profile::load_within(&path, Duration::from_secs(20));
+            assert_eq!(loaded.profile.channels[0].averaging_seconds, 70.0);
+            assert!(!loaded.locked && loaded.note.is_none());
+        });
+        let held = open();
+        let loaded = Profile::load_within(&path, Duration::from_millis(50));
+        assert!(loaded.locked && loaded.note.unwrap().contains("not saved"));
+        drop(held);
+        assert_eq!(Profile::load(&path).profile.channels[0].averaging_seconds, 70.0, "nothing moved it away");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

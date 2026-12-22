@@ -99,6 +99,16 @@ impl Memory {
     pub fn is_holding(&self) -> bool {
         self.active.is_some()
     }
+
+    /// The window is gone from under the hand.
+    pub fn let_go(&mut self) {
+        self.active = None;
+    }
+
+    /// Whether a text is being edited.
+    pub fn is_typing(&self) -> bool {
+        self.editor.is_some()
+    }
 }
 
 pub struct Ui<'a> {
@@ -280,7 +290,12 @@ impl<'a> Ui<'a> {
     }
 
     pub fn typing(&self) -> bool {
-        self.mem.editor.is_some()
+        self.mem.is_typing()
+    }
+
+    /// Whether the hand holds anything.
+    pub fn holding(&self) -> bool {
+        self.mem.is_holding()
     }
 
     /// Whether the pointer rested on this at the end of the last step.
