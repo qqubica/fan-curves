@@ -103,9 +103,20 @@ Other Super I/O chips are not supported.
 
 ## Install (Windows)
 
-Requirements: Windows 10/11, [PawnIO](https://pawnio.eu) installed, the
-[Rust toolchain](https://rustup.rs), and an elevated PowerShell for the first
-install.
+Requirements: Windows 10/11 and [PawnIO](https://pawnio.eu). Close every other
+program that controls fans first; two at the same time work against each other.
+
+1. Download the zip of the [latest release](https://github.com/qqubica/fan-curves/releases/latest)
+   and unzip it.
+2. Open PowerShell as administrator in that folder and run
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+
+The programs are not signed, so Windows can warn about them. To build them
+yourself, install the [Rust toolchain](https://rustup.rs) and run the same script
+from the source:
 
 ```powershell
 git clone https://github.com/qqubica/fan-curves
@@ -113,7 +124,7 @@ cd fan-curves
 powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
 ```
 
-The script builds the three programs, copies them to
+The script copies the three programs to
 `%LOCALAPPDATA%\Programs\FanCurvesRust`, registers two logon tasks (the daemon,
 elevated and hidden; the tray icon) and starts them. Run the same script again
 to update; an update needs no elevation. `install.ps1 -Undo` brings back the
@@ -126,7 +137,7 @@ preset; every later edit is saved to `%AppData%\FanCurves\profile.json`.
 To uninstall: turn **Start with Windows** off in the window (or run
 `fan-daemon.exe --uninstall-autostart` elevated), close the tray icon with its
 menu, stop the daemon with `fan-daemon.exe --send shutdown`, and delete the
-install folder.
+install folder and the Start menu entry.
 
 ## Using it
 

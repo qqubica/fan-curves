@@ -38,10 +38,9 @@ Write a new rule in the file of its folder. It goes here only when it holds for 
 - `AGENTS.md` only points here. Project instructions live in this file and in the
   `CLAUDE.md` of each folder; reusable lessons go in `docs/lessons/`, one per file with a one-line summary
   first. Do not duplicate one in the other.
-- Releases so far (v0.1.0–v0.3.1) are builds of the first generation. The Rust
-  programs are installed from source with `windows/install.ps1`; there is no
-  packaged Rust release yet. Workspace version is in `Cargo.toml` (`[workspace.package]`).
-  `gh release create` makes the tag remotely — run `git fetch --tags` after.
+- Releases v0.1.0–v0.3.1 are builds of the first generation; v1.0.1 is the first of the Rust programs. The zip comes from
+  `windows/package.ps1` and nothing else (`windows/CLAUDE.md`, "A release"). Workspace version is in `Cargo.toml`
+  (`[workspace.package]`). `gh release create` makes the tag remotely — run `git fetch --tags` after.
 
 ## Layout
 

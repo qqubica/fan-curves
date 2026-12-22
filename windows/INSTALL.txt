@@ -1,0 +1,48 @@
+Fan Curves for Windows
+======================
+
+Before you start
+----------------
+- Fan Curves drives motherboard fan headers on a Nuvoton NCT6686D chip, and the
+  fans of NVIDIA cards. Other fan chips are not supported.
+- Install PawnIO from https://pawnio.eu (the signed driver that it reads and
+  writes the chip with).
+- Close every other program that controls fans. Two at the same time work
+  against each other. If you have Fan Curves 0.3.1 or older: turn off its start
+  with Windows and exit it.
+
+Install or update
+-----------------
+1. Unzip this folder to any place. You can delete it afterwards, but it is also
+   the way back after an update (see below).
+2. Open PowerShell as administrator in the folder, and run
+
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+
+   An update does the same, and needs no administrator.
+
+The script copies the programs to %LOCALAPPDATA%\Programs\FanCurvesRust, adds two
+logon tasks (the fan control, hidden and with administrator rights, and the icon
+beside the clock), starts both, and then watches whether the fans really do what
+the curves ask. An update that does not pass this check is taken back by itself.
+
+Windows can warn about the programs, because they are not signed.
+
+Click the icon beside the clock to open the window. Windows 11 puts a new icon
+behind the small arrow; drag it onto the taskbar to keep it in sight.
+
+Go back to the version before
+-----------------------------
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Undo
+
+Remove
+------
+1. Turn "Start with Windows" off in the window.
+2. Close the icon with its menu.
+3. Run  %LOCALAPPDATA%\Programs\FanCurvesRust\fan-daemon.exe --send shutdown
+   The BIOS drives the fans again from here on.
+4. Delete the folder %LOCALAPPDATA%\Programs\FanCurvesRust and the entry
+   "Fan Curves" in the Start menu. Your settings and the history are in
+   %APPDATA%\FanCurves.
+
+Source, documentation and reports of faults: https://github.com/qqubica/fan-curves

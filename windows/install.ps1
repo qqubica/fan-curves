@@ -1,4 +1,5 @@
 # Build Fan Curves and install it outside the source checkout, then (re)start it.
+# In a downloaded release the programs lie beside this file, and nothing is built.
 #
 #   First install:  run from an ELEVATED PowerShell. Registering the two logon
 #                   tasks (hidden elevated daemon, ordinary-privilege tray)
@@ -12,7 +13,7 @@
 # hardware, twelve ticks in a row). Otherwise the version that ran before comes
 # back by itself. It stays in the folder "previous" until the next update:
 #
-#   Go back by hand:  windows\install.ps1 -Undo
+#   Go back by hand:  install.ps1 -Undo
 #
 # Between the daemon's shutdown and its restart the fans are on the BIOS curve,
 # the same safe state as Pause. The profile in %APPDATA%\FanCurves is not
@@ -28,7 +29,8 @@ $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
-$built = Join-Path $repo 'target\release'
+$packaged = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'fan-daemon.exe')
+$built = if ($packaged) { $PSScriptRoot } else { Join-Path $repo 'target\release' }
 $install = Join-Path $env:LOCALAPPDATA 'Programs\FanCurvesRust'
 $previous = Join-Path $install 'previous'
 $profileFile = Join-Path $env:APPDATA 'FanCurves\profile.json'
@@ -209,7 +211,8 @@ if ($Undo) {
     return
 }
 
-if (-not $SkipBuild) {
+if ($built -eq $install) { throw "Unzip the download to another place than $install, and run it from there." }
+if (-not $SkipBuild -and -not $packaged) {
     if (-not (Test-Path $cargo)) { throw "Cargo was not found at $cargo" }
     & $cargo build --release --manifest-path (Join-Path $repo 'Cargo.toml')
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed; the installation was not touched.' }
@@ -275,4 +278,4 @@ $shortcut.Save()
 
 Write-Output $verdict.Text
 Write-Output "Fan Curves is installed in $install"
-if ($canGoBack) { Write-Output 'The version before it is kept; "windows\install.ps1 -Undo" brings it back.' }
+if ($canGoBack) { Write-Output 'The version before it is kept; "install.ps1 -Undo" brings it back.' }

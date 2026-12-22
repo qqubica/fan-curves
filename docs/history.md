@@ -1220,3 +1220,8 @@ programs of one version, and an update leaves the fans without a daemon for thre
 (The windows were started on a desktop of their own, `CreateDesktop` and `STARTUPINFO.lpDesktop`, so that nothing appeared on the screen. A relay
 between the window and the running daemon let only questions through; so the window had the real history and could not change
 anything.)
+
+**1.0.1, the first release of the Rust programs** (2026-12-22). 1.0.0 was only installed from source. A zip needed three things: programs
+that have the C runtime inside, an installer that takes the programs beside it, and the licenses (`windows/package.ps1`). One fault was
+repaired on the way: a window that was opened while a fixed speed ran showed "until I say so", whatever really ended that speed, and the
+next move of the slider made it true.

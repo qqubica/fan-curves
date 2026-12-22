@@ -40,3 +40,15 @@
 - Windows 11 Memory Integrity (HVCI) blocks WinRing0; the daemon needs **PawnIO** (https://pawnio.eu, silent install flags
   `-install -silent`). If locally built binaries fail to start with 0x800711C7, Smart App Control went back to enforcement (registry
   `VerifiedAndReputablePolicyState`).
+
+## A release
+
+`windows/package.ps1` makes `target\FanCurves-<version>-win-x64.zip`: the three programs, `install.ps1` with its two files, `INSTALL.txt`
+and the licenses. Commit and push first, because the script names the commit that it was built from.
+
+- **Never put the files of `target\release` into a release.** They need `vcruntime140.dll`, which many PCs do not have, and they contain
+  paths of the user who built them. The script builds with other flags into `target\package` and refuses a program that has either.
+- `install.ps1` is the same file in the source and in the zip. With `fan-daemon.exe` beside it, it installs that one and builds nothing.
+- `THIRD-PARTY.txt` is made from `cargo tree`. The release number of the PawnIO modules in it is written by hand: change it together with
+  the `.bin` files.
+- Publish: `gh release create v<version> <zip> --title "Fan Curves <version>" --notes-file <file>`.
