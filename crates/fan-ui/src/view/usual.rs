@@ -2,6 +2,7 @@
 //! long the average stays there, and how fast the CPU and the GPU run then.
 
 use fan_core::proto::Status;
+use fan_core::HeatSources;
 
 use super::curve::{Plot, COLD, WARM};
 use super::parts::plate;
@@ -16,13 +17,14 @@ struct Part {
     name: &'static str,
     /// As fast as such a part gets; its lane is so tall.
     most_ghz: f32,
+    cooled: fn(HeatSources) -> bool,
     usual: fn(&Degree) -> f32,
     now: fn(&Status) -> Option<f64>,
 }
 
 const PARTS: [Part; 2] = [
-    Part { name: "CPU", most_ghz: 6.0, usual: |d| d.cpu, now: |s| s.cpu_ghz },
-    Part { name: "GPU", most_ghz: 3.4, usual: |d| d.gpu, now: |s| s.gpu_ghz },
+    Part { name: "CPU", most_ghz: 6.0, cooled: |c| c.cpu, usual: |d| d.cpu, now: |s| s.cpu_ghz },
+    Part { name: "GPU", most_ghz: 3.4, cooled: |c| c.gpu, usual: |d| d.gpu, now: |s| s.gpu_ghz },
 ];
 
 /// Pixels. One scale for both lanes: the same height is the same speed.
@@ -35,11 +37,13 @@ fn week(app: &App) -> Option<&Answer> {
     app.preview.as_ref().filter(|a| a.channel == app.channel && a.hours >= 1.0)
 }
 
-/// The parts whose clock is known. A PC without an NVIDIA card has no lane
-/// for one.
+/// The parts that the fans of this channel cool, as in the history: the CPU
+/// cooler has the CPU, the GPU fans the GPU, the case fans both. A part whose
+/// clock is not known has no lane, like the GPU of a PC without an NVIDIA card.
 fn parts(app: &App) -> Vec<&'static Part> {
     let recorded = |p: &Part| week(app).is_some_and(|a| a.usual.iter().any(|d| !(p.usual)(d).is_nan()));
-    PARTS.iter().filter(|p| (p.now)(&app.status).is_some() || recorded(p)).collect()
+    let Some(cools) = app.config().map(|c| c.heat_sources()) else { return Vec::new() };
+    PARTS.iter().filter(|p| (p.cooled)(cools) && ((p.now)(&app.status).is_some() || recorded(p))).collect()
 }
 
 /// The room that the lanes need below the plot.

@@ -38,8 +38,8 @@ Fan Curves does the same for a desktop:
 ## A window that knows what happened
 
 The curve is drawn over your own PC's temperatures. The gray bars show where the
-average was in the last week, and under them how fast the CPU and the GPU ran at
-each temperature. The steps that the average never reached are dim, and the
+average was in the last week, and under them how fast the part that these fans
+cool ran at each temperature: the CPU, the GPU, or both for the case fans. The steps that the average never reached are dim, and the
 orange dot is now.
 
 **Drag a step and see what it would have done.** While you drag, the last seven

@@ -50,8 +50,8 @@ command line.
   warning or a setting. All tokens are in `theme.rs`; no view has a color or a size of text of its own.
 - Two faces: Bahnschrift (`Face::Dial`) for numbers and names, Segoe UI Variable for sentences. No capitals for labels, no title
   above a title.
-- **The curve is drawn over what happened**: the gray bars are where the average was in the last week, and two lanes of bars under them
-  are how fast the CPU and the GPU ran then. The steps above the peak are dim ("not reached in 6 days, highest 54°"), the dotted line is a
+- **The curve is drawn over what happened**: the gray bars are where the average was in the last week, and the lanes of bars under
+  them are how fast the part that the fans cool ran then: the CPU, the GPU, or both. The steps above the peak are dim ("not reached in 6 days, highest 54°"), the dotted line is a
   setting that the fans do not follow (zero snap, floor, a card's minimum).
 - **One scale per picture.** What has another unit gets a lane of its own on the same axis, never a second scale in one plot: temperature,
   speed and clocks over time in the history, the clocks over temperature under the curve. Lines differ by width and dash, not by color.
@@ -70,8 +70,9 @@ command line.
   on both axes (`docs/lessons/free-curve-hover.md`).
 - **What is usual** (`usual`): for each whole degree of the average its share of the time and the mean clock of the CPU and the GPU,
   `work::by_degree`, from the same replay as the four numbers. "Speed" of a CPU or GPU is its clock in GHz: Kuba's word, never a load in
-  percent. Both lanes have the same pixels for a GHz, so they need no scale; the number at the right is the speed now. Every channel has
-  both lanes; a PC without an NVIDIA card has none for the GPU. A degree without a known clock is a hole. The pointer, or the point in the
+  percent. Both lanes have the same pixels for a GHz, so they need no scale; the number at the right is the speed now. A channel
+  has the lanes of what its fans cool (`heat_sources`, as in the history): the CPU cooler the CPU, the GPU fans the GPU, the case fans
+  both. The plot of the curve takes the room that a missing lane leaves. A PC without an NVIDIA card has no lane for the GPU. A degree without a known clock is a hole. The pointer, or the point in the
   hand, lights up all bars of its degree.
 - **The four numbers** under it come from `whatif::replay` on the last seven days, in the worker. A new question replaces a waiting
   one, so a drag never queues up work.
@@ -90,7 +91,7 @@ command line.
 ## Looking at a change
 
 ```
-fan-ui --sim --picture out.png channel 2 range 21600 tab checkup drag 573,346,615,346
+fan-ui --sim --picture out.png channel 2 range 21600 tab checkup drag 573,373,615,373
 ```
 
 draws the real window into a file, without a window, and works while the screen is off. A debug build simulates 20 minutes of past, a

@@ -443,7 +443,7 @@ mod tests {
         // A click that trembles moves nothing.
         look(&mut a, &mut m, at(pt(place.x + 1.0, place.y + 1.0)));
         assert!(a.draft.is_none());
-        let there = pt(place.x + 21.0, place.y - 28.0);
+        let there = pt(place.x + 21.0, place.y - 31.0);
         let sheet = look(&mut a, &mut m, at(there));
         assert!(sheet.has("from 53° at 20%"), "it follows: {:?}", sheet.texts.iter().find(|(_, t)| t.starts_with("from ")));
         assert!(a.outbox.is_empty(), "nothing is sent before it lets go");
@@ -465,7 +465,7 @@ mod tests {
         let place = where_is(&mut a, &mut m, "from 50° at 10%");
         // A file edited by hand can have it.
         a.profile.channels[0].points.last_mut().unwrap().temp_c = 112.0;
-        let there = pt(place.x + 62.0 * 8.375, place.y - 256.0);
+        let there = pt(place.x + 62.0 * 8.375, place.y - 280.0);
         assert!(look(&mut a, &mut m, at(there)).has("from 112° at 100%"));
     }
 
@@ -473,6 +473,13 @@ mod tests {
     fn the_speeds_of_the_cpu_and_the_gpu_lie_under_the_curve() {
         let mut a = app();
         let mut m = Memory::default();
+        // Each channel has the parts that its fans cool.
+        for (channel, cpu, gpu) in [(0, true, false), (2, false, true), (1, true, true)] {
+            a.select(channel);
+            a.preview = app().preview.map(|p| Answer { channel, ..p });
+            let sheet = look(&mut a, &mut m, Input::default());
+            assert_eq!((sheet.has("now 4.9 GHz"), sheet.has("now 1.7 GHz")), (cpu, gpu), "channel {channel}");
+        }
         let lane = look(&mut a, &mut m, Input::default()).find("now 4.9 GHz").expect("the speed now").mid_y();
         // Anywhere on the chart the pointer brings up the speeds at its
         // temperature; when it rests on the bars, a sentence says it.

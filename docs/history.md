@@ -1194,7 +1194,7 @@ The README pictures were made with
 
 ```
 fan-ui --sim --picture docs/screenshot.png channel 0 range 3600 tab journal scale 1.5 wait 5
-fan-ui --sim --picture docs/preview.png channel 2 range 86400 tab checkup scale 1.5 wait 8 drag 573,346,648,346
+fan-ui --sim --picture docs/preview.png channel 2 range 86400 tab checkup scale 1.5 wait 8 drag 573,373,648,373
 ```
 
 **The hidden start of the window was not taken over** (2026-12-22). The branch `slow-first-open` was written for the egui window of 0.4:
@@ -1251,3 +1251,7 @@ ran at that degree, and at the right how fast they run now.
 
 The clocks of a week cost the window 2.4 MB at most: whole MHz in 16 bits. They are recorded since 1.0.0, so on this PC the lanes know
 nothing from before 2026-12-22, 09:54; the logs of 0.4 have no clocks.
+
+**Only what the fans cool (1.1.1).** Kuba, on the same day, about both lanes in every channel: "The CPU speed should be only on CPU graph
+and GPU should be only on GPU. You can put both in case". So the lanes follow `heat_sources`, the rule that the history has had all the
+time. A channel with one lane gives the room to the plot of the curve: 311 pixels for the CPU cooler, 324 for the GPU fans.
