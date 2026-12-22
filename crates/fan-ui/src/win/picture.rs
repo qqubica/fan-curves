@@ -6,7 +6,8 @@
 //! `back SECONDS` (how far the history is scrolled back), `simple 1`,
 //! `scale 1.5`, `mouse X,Y`, `click X,Y`, `double X,Y`, `type TEXT` (`<` is the
 //! Backspace key), `tabs N` (presses the key), `drag X,Y,X2,Y2` (keeps
-//! holding), `wait SECONDS`.
+//! holding), `wait SECONDS` (without it the picture is taken as soon as
+//! everything is there).
 
 use std::io;
 use std::sync::mpsc::channel;
@@ -26,7 +27,13 @@ fn points(text: &str) -> Vec<Point> {
     numbers.chunks_exact(2).map(|p| pt(p[0], p[1])).collect()
 }
 
-pub fn take(args: &[String]) -> io::Result<()> {
+/// Until a daemon answers. A simulated one lives through a day first.
+const PATIENCE_SECONDS: f64 = 3.0;
+const PATIENCE_WITH_A_SIMULATION_SECONDS: f64 = 30.0;
+/// Until the history has been read, once a daemon answers.
+const READING_SECONDS: f64 = 5.0;
+
+pub fn take(args: &[String], simulation: bool) -> io::Result<()> {
     let wrong = || io::Error::other("--picture FILE [option value]…");
     let (file, options) = args.split_first().ok_or_else(wrong)?;
     let mut app = App::new(unix_now());
@@ -35,7 +42,7 @@ pub fn take(args: &[String]) -> io::Result<()> {
     let also = tell.clone();
     let link = Link::start(move |n| drop(tell.send(n)));
     let worker = Worker::start(move |n| drop(also.send(n)));
-    let (mut scale, mut wait, mut channel) = (1.0f32, 3.0, 0);
+    let (mut scale, mut wait, mut channel) = (1.0f32, None, 0);
     let (mut mouse, mut click, mut drag) = (Vec::new(), Vec::new(), Vec::new());
     let (mut double, mut typed, mut tabs) = (Vec::new(), String::new(), 0);
     for option in options.chunks(2) {
@@ -55,7 +62,7 @@ pub fn take(args: &[String]) -> io::Result<()> {
             "back" => app.view.end = Some(app.now - number),
             "simple" => app.developer = number == 0.0,
             "scale" => scale = number as f32,
-            "wait" => wait = number,
+            "wait" => wait = Some(number),
             "mouse" => mouse = points(value),
             "click" => click = points(value),
             "drag" => drag = points(value),
@@ -91,16 +98,24 @@ pub fn take(args: &[String]) -> io::Result<()> {
         begun.elapsed()
     };
     let at = |p: Option<&Point>| Input { mouse: p.copied(), ..Default::default() };
-    let mut rest = |app: &mut App, input: &Input, seconds: f64| {
+    let mut rest_until = |app: &mut App, input: &Input, seconds: f64, enough: fn(&App) -> bool| {
         let until = Instant::now() + Duration::from_secs_f64(seconds);
         let mut slowest = Duration::ZERO;
-        while Instant::now() < until {
+        while Instant::now() < until && !enough(app) {
             slowest = step(app, input.clone());
             std::thread::sleep(Duration::from_millis(40));
         }
         slowest
     };
-    rest(&mut app, &at(None), wait);
+    if wait.is_none() {
+        let patience = if simulation { PATIENCE_WITH_A_SIMULATION_SECONDS } else { PATIENCE_SECONDS };
+        rest_until(&mut app, &at(None), patience, App::ready);
+        if app.ready() {
+            rest_until(&mut app, &at(None), READING_SECONDS, App::has_everything);
+        }
+    }
+    let mut rest = |app: &mut App, input: &Input, seconds: f64| rest_until(app, input, seconds, |_| false);
+    rest(&mut app, &at(None), wait.unwrap_or(0.0));
     for p in &click {
         rest(&mut app, &Input { pressed: true, ..at(Some(p)) }, 0.01);
         rest(&mut app, &Input { released: true, ..at(Some(p)) }, 0.01);

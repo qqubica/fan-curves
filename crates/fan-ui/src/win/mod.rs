@@ -21,8 +21,8 @@ pub fn start(args: Vec<String>) {
     let result = match words[..] {
         [] => window::run(place()).map_err(|e| e.to_string()),
         ["--sim"] => sim::with_simulation(|| window::run(None).map_err(|e| e.to_string())),
-        ["--picture", ..] => picture::take(&args[1..]).map_err(|e| e.to_string()),
-        ["--sim", "--picture", ..] => sim::with_simulation(|| picture::take(&args[2..]).map_err(|e| e.to_string())),
+        ["--picture", ..] => picture::take(&args[1..], false).map_err(|e| e.to_string()),
+        ["--sim", "--picture", ..] => sim::with_simulation(|| picture::take(&args[2..], true).map_err(|e| e.to_string())),
         _ => Err(USAGE.into()),
     };
     if let Err(e) = result {

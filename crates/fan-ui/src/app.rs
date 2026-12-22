@@ -99,6 +99,8 @@ pub struct App {
     pub until: FixedUntil,
 
     pub history: History,
+    /// The recorded part of the last day has come.
+    day_read: bool,
     pub view: View,
     month_asked: Option<(usize, f64)>,
     pub preview: Option<Answer>,
@@ -156,6 +158,7 @@ impl App {
             unanswered: 0,
             until: FixedUntil::Off,
             history: History::default(),
+            day_read: false,
             view: View { seconds: RANGES[0].1, end: None },
             month_asked: None,
             preview: None,
@@ -192,6 +195,20 @@ impl App {
 
     pub fn ready(&self) -> bool {
         self.link == Link::Up && self.status.ok && !self.profile.channels.is_empty()
+    }
+
+    /// Whether everything has come that a window asks for by itself: the last
+    /// day, the preview of the channel, the checkup, and the month where the
+    /// history shows it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn has_everything(&self) -> bool {
+        let (from, to) = self.stretch();
+        let month = || self.history.coarse.as_ref().is_some_and(|c| c.channel == self.channel);
+        self.ready()
+            && self.day_read
+            && self.preview.as_ref().is_some_and(|p| p.channel == self.channel)
+            && self.findings.is_some()
+            && (!History::is_long(from, to, self.now) || month())
     }
 
     /// The settings before the change that the preview talks about.
@@ -298,6 +315,7 @@ impl App {
                 // Ticks that arrived while the files were being read.
                 s.extend(&self.history.fine);
                 self.history.fine = s;
+                self.day_read = true;
             }
             News::Month(m) => self.history.coarse = Some(m),
             News::Preview(p) if p.era != self.era => {}

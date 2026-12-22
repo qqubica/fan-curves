@@ -24,6 +24,10 @@ pub struct Link {
     pub fresh: Arc<AtomicBool>,
 }
 
+/// The pauses between two tries to reach the daemon. The first ones are short:
+/// a daemon that was started a moment ago is there in a moment.
+const PAUSES_MS: [u64; 5] = [30, 60, 120, 300, 700];
+
 /// How old the list of sensors and fans may get while nobody looks at it.
 const INVENTORY_LIFE: Duration = Duration::from_secs(10);
 
@@ -32,10 +36,14 @@ impl Link {
         let (commands, waiting) = channel::<Order>();
         let fresh = Arc::new(AtomicBool::new(false));
         let (theirs, also) = (Arc::clone(&fresh), tell.clone());
-        std::thread::spawn(move || loop {
-            let Err(e) = follow(&tell, &theirs);
-            tell(News::Down { why: explain(&e), orphaned: fan_core::client::fans_are_orphaned() });
-            std::thread::sleep(Duration::from_millis(700));
+        std::thread::spawn(move || {
+            let mut tries = 0;
+            loop {
+                let Err(e) = follow(&tell, &theirs, &mut tries);
+                tell(News::Down { why: explain(&e), orphaned: fan_core::client::fans_are_orphaned() });
+                std::thread::sleep(Duration::from_millis(PAUSES_MS[tries.min(PAUSES_MS.len() - 1)]));
+                tries += 1;
+            }
         });
         std::thread::spawn(move || {
             let mut line: Option<Client> = None;
@@ -84,13 +92,15 @@ fn carry(line: &mut Option<Client>, request: &Request) -> io::Result<Ack> {
     line.insert(Client::connect()?).ask(request)
 }
 
-fn follow(tell: &impl Fn(News), fresh: &AtomicBool) -> io::Result<std::convert::Infallible> {
+/// `tries` starts anew with every daemon that answers.
+fn follow(tell: &impl Fn(News), fresh: &AtomicBool, tries: &mut usize) -> io::Result<std::convert::Infallible> {
     let mut c = Client::connect()?;
     let i: Inventory = c.ask(&Request::Inventory)?;
     let mut asked = Instant::now();
     let p: ProfileReply = c.ask(&Request::Profile)?;
     let mut revision = p.revision;
     let first: Status = c.ask(&Request::Status { after: None })?;
+    *tries = 0;
     let mut tick = first.tick;
     tell(News::Inventory(Box::new(i)));
     tell(News::Profile(Box::new(p)));
