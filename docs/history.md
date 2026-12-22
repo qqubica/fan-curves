@@ -1196,3 +1196,27 @@ The README pictures were made with
 fan-ui --sim --picture docs/screenshot.png channel 0 range 3600 tab journal scale 1.5 wait 5
 fan-ui --sim --picture docs/preview.png channel 2 range 86400 tab checkup scale 1.5 wait 8 drag 573,368,648,368
 ```
+
+**The hidden start of the window was not taken over** (2026-12-22). The branch `slow-first-open` was written for the egui window of 0.4:
+the tray started `fan-ui --prelaunch` while the pointer rested on its icon, and the click only had to show the window. Kuba asked to
+measure whether 1.0.0 still needs it. Time from the start of the process to a visible window, 15 starts each, on a PC that other work kept
+at about 80 % CPU:
+
+| | median | fastest to slowest |
+| --- | --- | --- |
+| window of 1.0.0 | 81 ms | 65 to 268 ms |
+| window of 0.4.1 | 605 ms | 379 to 935 ms |
+| the branch, plain start | 493 ms | 375 to 913 ms |
+| the branch, started 0.7 s before the click | 47 ms | 31 to 285 ms |
+| 1.0.0 from a file that was never in memory | 218 ms | 146 to 431 ms |
+| 0.4.1 from a file that was never in memory | 701 ms | 611 to 3,659 ms |
+
+What was slow is gone with OpenGL. The window of 1.0.0 loads no graphics driver, and every library that it uses is in memory already,
+because other programs use it too; only its own file of 1.7 MB can come from the disk. A hidden start would win about 35 ms for a
+second way to start, a wait of 15 s and a race between the two. The branch also had a log of start times, which is not needed at this
+speed, and `install.ps1 -UiOnly`, which left the daemon alone. That one does not fit any more: the check after an update vouches for three
+programs of one version, and an update leaves the fans without a daemon for three seconds only.
+
+(The windows were started on a desktop of their own, `CreateDesktop` and `STARTUPINFO.lpDesktop`, so that nothing appeared on the screen. A relay
+between the window and the running daemon let only questions through; so the window had the real history and could not change
+anything.)
