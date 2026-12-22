@@ -69,11 +69,12 @@ impl ChannelConfig {
     /// clock; every other channel (the case fans) cools both and shows both.
     pub fn heat_sources(&self) -> HeatSources {
         let ids = if self.control_ids.is_empty() { &self.sensor_ids } else { &self.control_ids };
-        let name = self.name.to_ascii_lowercase();
+        // The engine asks on every tick, so this makes no lowercase copy.
+        let named = |part: &[u8; 3]| self.name.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(part));
         let gpu_ids = !ids.is_empty() && ids.iter().all(|id| id.contains("/nvidiagpu/"));
-        if gpu_ids || name.contains("gpu") {
+        if gpu_ids || named(b"gpu") {
             HeatSources { cpu: false, gpu: true }
-        } else if name.contains("cpu") {
+        } else if named(b"cpu") {
             HeatSources { cpu: true, gpu: false }
         } else {
             HeatSources { cpu: true, gpu: true }

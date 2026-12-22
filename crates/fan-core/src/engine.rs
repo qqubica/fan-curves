@@ -688,11 +688,12 @@ impl<B: HardwareBackend> FanEngine<B> {
             let value = self.hw.read_value(&s.id);
             let value = match s.kind {
                 SensorKind::Temp => {
-                    // Looked up first: `entry` would copy every id on every tick.
-                    if !self.gates.contains_key(&s.id) {
-                        self.gates.insert(s.id.clone(), SpikeGate::default());
-                    }
-                    self.gates.get_mut(&s.id).and_then(|g| g.accept(value))
+                    // `entry` alone would copy every id on every tick.
+                    let gate = match self.gates.get_mut(&s.id) {
+                        Some(gate) => gate,
+                        None => self.gates.entry(s.id.clone()).or_default(),
+                    };
+                    gate.accept(value)
                 }
                 SensorKind::Rpm => value,
             };
@@ -723,16 +724,17 @@ impl<B: HardwareBackend> FanEngine<B> {
         let (cpu, gpu) = (works && self.cpu_guard.active(), works && self.gpu_guard.active());
         let was = std::mem::replace(&mut self.guarding, (cpu, gpu));
         for (part, was, is, die) in [("CPU", was.0, cpu, self.dies.cpu), ("GPU", was.1, gpu, self.dies.gpu)] {
-            let temp = die.map_or(String::new(), |t| format!(" at {t:.0}°"));
+            let temp = || die.map_or(String::new(), |t| format!(" at {t:.0}°"));
             if is && !was {
                 let text = format!(
-                    "heat guard on: the {part} stays hot{temp}; its fans run at {:.0}% or more",
+                    "heat guard on: the {part} stays hot{}; its fans run at {:.0}% or more",
+                    temp(),
                     p.heat_guard_percent
                 );
                 self.notes.push((Kind::Guard, text));
             } else if was && works && !is {
                 // A pause or an override ends it too, and has its own entry.
-                self.notes.push((Kind::System, format!("heat guard off: the {part} has cooled{temp}")));
+                self.notes.push((Kind::System, format!("heat guard off: the {part} has cooled{}", temp())));
             }
         }
         if !p.heat_guard_enabled {
@@ -881,14 +883,14 @@ impl<B: HardwareBackend> FanEngine<B> {
                 .iter()
                 .zip(&rpms)
                 .map(|(id, rpm)| {
-                    if !self.health.contains_key(id) {
-                        self.health.insert(id.clone(), FanHealth::default());
-                    }
                     let countable = self.hw.controls().iter().find(|c| c.id == *id).and_then(|c| c.tach_floor_rpm);
                     // The one that somebody looks for runs at another speed.
                     let sought = self.identify.as_ref().is_some_and(|(i, _)| i == id);
                     let duty = (applied && plan.fans.contains(id) && !sought).then_some(d.output);
-                    let Some(h) = self.health.get_mut(id) else { return false };
+                    let h = match self.health.get_mut(id) {
+                        Some(h) => h,
+                        None => self.health.entry(id.clone()).or_default(),
+                    };
                     let is = h.step(now, duty, *rpm, countable);
                     push |= h.wants_push(now);
                     if h.is_news() {

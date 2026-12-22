@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crate::backend::{ControlTruth, HardwareBackend, HwControl, HwSensor, SensorKind, SensorRole};
 use crate::rng::Rng;
 
@@ -28,7 +26,6 @@ pub struct SimulatedBackend {
     spike_until: f64,
     load_until: f64,
     game_until: f64,
-    duty: HashMap<String, f64>, // control id -> commanded %
     fans: Vec<Fan>,
     sensors: Vec<HwSensor>,
     controls: Vec<HwControl>,
@@ -49,6 +46,8 @@ struct Fan {
     /// A standing fan does not break away below this duty.
     start_percent: f64,
     rpm: f64,
+    /// What was asked for, in percent; None = the firmware has it.
+    duty: Option<f64>,
 }
 
 /// Same limit as the real chip: slower than this reads as 0.
@@ -61,7 +60,7 @@ const fn fan(id: &'static str, name: &'static str, place: Place, max_rpm: f64, s
         Place::Gpu => 0.0,
         _ => max_rpm * 0.35,
     };
-    Fan { id, name, place, max_rpm, start_percent, rpm }
+    Fan { id, name, place, max_rpm, start_percent, rpm, duty: None }
 }
 
 impl Default for SimulatedBackend {
@@ -106,7 +105,6 @@ impl SimulatedBackend {
             spike_until: -1.0,
             load_until: -1.0,
             game_until: -1.0,
-            duty: HashMap::new(),
             fans,
             sensors: vec![
                 temp("sim/cpu", "CPU die (Tctl)").with_role(SensorRole::CpuDie),
@@ -190,7 +188,7 @@ impl HardwareBackend for SimulatedBackend {
 
         // Fans first: the air is what the duty of the last tick made of them.
         for f in &mut self.fans {
-            let duty = match (self.duty.get(f.id).copied(), f.place) {
+            let duty = match (f.duty, f.place) {
                 (Some(d), Place::Gpu) if d > 0.0 => d.max(GPU_MIN_PERCENT),
                 (Some(d), p) if p != Place::Gpu => d,
                 // The driver's own policy: off when cool, else a gentle ramp.
@@ -239,20 +237,22 @@ impl HardwareBackend for SimulatedBackend {
     }
 
     fn set_control(&mut self, control_id: &str, percent: f64) {
-        if self.fans.iter().any(|f| f.id == control_id) {
-            self.duty.insert(control_id.to_string(), percent);
+        if let Some(f) = self.fans.iter_mut().find(|f| f.id == control_id) {
+            f.duty = Some(percent);
         }
     }
 
     /// Like the real card, a GPU fan at 0 % is the driver's own policy, and
     /// that is not a write of ours.
     fn control_write_succeeded(&self, control_id: &str) -> bool {
-        let gpu = self.fans.iter().any(|f| f.id == control_id && f.place == Place::Gpu);
-        !(gpu && self.duty.get(control_id).is_some_and(|d| *d <= 0.0))
+        let f = self.fans.iter().find(|f| f.id == control_id);
+        !f.is_some_and(|f| f.place == Place::Gpu && f.duty.is_some_and(|d| d <= 0.0))
     }
 
     fn release_control(&mut self, control_id: &str) {
-        self.duty.remove(control_id);
+        if let Some(f) = self.fans.iter_mut().find(|f| f.id == control_id) {
+            f.duty = None;
+        }
     }
 
     fn read_control_rpm(&self, control_id: &str) -> Option<f64> {
@@ -263,11 +263,10 @@ impl HardwareBackend for SimulatedBackend {
 
     fn control_truth(&self, control_id: &str) -> Option<ControlTruth> {
         let f = self.fans.iter().find(|f| f.id == control_id)?;
-        let command = self.duty.get(control_id).copied();
         Some(ControlTruth {
-            ours: command.is_some_and(|c| f.place != Place::Gpu || c > 0.0),
-            command,
-            driven: command,
+            ours: f.duty.is_some_and(|c| f.place != Place::Gpu || c > 0.0),
+            command: f.duty,
+            driven: f.duty,
             ..Default::default()
         })
     }
