@@ -7,6 +7,7 @@ mod panel;
 mod parts;
 mod past;
 mod sidebar;
+mod usual;
 
 use crate::app::{App, Link};
 use crate::paint::*;
@@ -25,9 +26,9 @@ const PANEL: f32 = 300.0;
 pub fn size(developer: bool) -> (f32, f32) {
     let w = 2.0 * MARGIN + SIDEBAR + GAP + CENTER;
     if developer {
-        (w + GAP + PANEL, 868.0)
+        (w + GAP + PANEL, 900.0)
     } else {
-        (w, 724.0)
+        (w, 784.0)
     }
 }
 
@@ -153,12 +154,18 @@ mod tests {
     use crate::app::{News, Tab, RANGES};
     use crate::ui::testing::*;
     use crate::ui::{Input, Memory};
-    use crate::work::Answer;
+    use crate::work::{Answer, Degree};
 
     const NOW: f64 = 1.797e9;
 
     fn stats() -> Stats {
         Stats { hours: 160.0, starts: 1, ..Default::default() }
+    }
+
+    /// Between 40° and 60°, with the clocks known up to 55°.
+    fn degree(t: i32) -> Degree {
+        let known = |ghz| if (40..55).contains(&t) { ghz } else { f32::NAN };
+        Degree { share: if (40..60).contains(&t) { 0.05 } else { 0.0 }, cpu: known(4.4), gpu: known(2.1) }
     }
 
     /// A PC with three channels, a day of history and something to say on
@@ -199,6 +206,8 @@ mod tests {
             tick: 1,
             time: NOW,
             applying: true,
+            cpu_ghz: Some(4.9),
+            gpu_ghz: Some(1.7),
             channels,
             ..Default::default()
         })));
@@ -250,7 +259,7 @@ mod tests {
             settled: stats(),
             changed: None,
             ghost: None,
-            usual: (0..111).map(|t| if (40..60).contains(&t) { 0.05 } else { 0.0 }).collect(),
+            usual: (0..111).map(degree).collect(),
             peak: 59.0,
             measured: true,
         });
@@ -299,8 +308,12 @@ mod tests {
     #[test]
     fn everything_can_be_drawn_in_every_state() {
         type Change = fn(&mut App);
-        let states: [(&str, Change); 9] = [
+        let states: [(&str, Change); 10] = [
             ("as usual", |_| {}),
+            ("no clocks", |a| {
+                (a.status.cpu_ghz, a.status.gpu_ghz) = (None, None);
+                a.preview.as_mut().unwrap().usual.iter_mut().for_each(|d| (d.cpu, d.gpu) = (f32::NAN, f32::NAN));
+            }),
             ("no daemon yet", |a| *a = App::new(NOW)),
             ("the daemon is gone", |a| a.hear(News::Down { why: "The daemon has stopped".into(), orphaned: true })),
             ("no channels", |a| a.profile.channels.clear()),
@@ -333,9 +346,9 @@ mod tests {
                     a.select(i % 3);
                     let mut m = Memory::default();
                     look(&mut a, &mut m, Input::default());
-                    // With the pointer on the curve, on the history, and on
-                    // the panel.
-                    for p in [pt(560.0, 300.0), pt(620.0, 700.0), pt(1200.0, 300.0)] {
+                    // With the pointer on the curve, on the speeds under it,
+                    // on the history, and on the panel.
+                    for p in [pt(560.0, 300.0), pt(560.0, 455.0), pt(620.0, 700.0), pt(1200.0, 300.0)] {
                         look(&mut a, &mut m, Input { wheel: 1.0, now: 1.0, ..at(p) });
                         look(&mut a, &mut m, Input { now: 3.0, ..at(p) });
                     }
@@ -430,7 +443,7 @@ mod tests {
         // A click that trembles moves nothing.
         look(&mut a, &mut m, at(pt(place.x + 1.0, place.y + 1.0)));
         assert!(a.draft.is_none());
-        let there = pt(place.x + 21.0, place.y - 32.0);
+        let there = pt(place.x + 21.0, place.y - 28.0);
         let sheet = look(&mut a, &mut m, at(there));
         assert!(sheet.has("from 53° at 20%"), "it follows: {:?}", sheet.texts.iter().find(|(_, t)| t.starts_with("from ")));
         assert!(a.outbox.is_empty(), "nothing is sent before it lets go");
@@ -443,6 +456,41 @@ mod tests {
         look(&mut a, &mut m, at(there));
         look(&mut a, &mut m, Input { pressed: true, double: true, ..at(there) });
         assert_eq!(sent(&mut a).unwrap().channels[0].points.len(), points.len());
+    }
+
+    #[test]
+    fn a_step_beyond_the_chart_breaks_nothing() {
+        let mut a = app();
+        let mut m = Memory::default();
+        let place = where_is(&mut a, &mut m, "from 50° at 10%");
+        // A file edited by hand can have it.
+        a.profile.channels[0].points.last_mut().unwrap().temp_c = 112.0;
+        let there = pt(place.x + 62.0 * 8.375, place.y - 256.0);
+        assert!(look(&mut a, &mut m, at(there)).has("from 112° at 100%"));
+    }
+
+    #[test]
+    fn the_speeds_of_the_cpu_and_the_gpu_lie_under_the_curve() {
+        let mut a = app();
+        let mut m = Memory::default();
+        let lane = look(&mut a, &mut m, Input::default()).find("now 4.9 GHz").expect("the speed now").mid_y();
+        // Anywhere on the chart the pointer brings up the speeds at its
+        // temperature; when it rests on the bars, a sentence says it.
+        let x = where_is(&mut a, &mut m, "4.4 GHz").x;
+        look(&mut a, &mut m, Input { now: 1.0, ..at(pt(x, lane)) });
+        let sheet = look(&mut a, &mut m, Input { now: 2.0, ..at(pt(x, lane)) });
+        assert!(sheet.find("4.4 GHz").is_some() && sheet.find("2.1 GHz").is_some());
+        assert!(sheet.has("the CPU ran at 4.4 GHz and the GPU at 2.1 GHz on average."), "{:?}", sheet.texts.last());
+        // Ten degrees further nobody has recorded a clock.
+        look(&mut a, &mut m, Input { now: 3.0, ..at(pt(x + 84.0, lane)) });
+        let sheet = look(&mut a, &mut m, Input { now: 4.0, ..at(pt(x + 84.0, lane)) });
+        assert!(sheet.has("is not recorded yet") && !sheet.has("4.4 GHz"));
+        // A PC without an NVIDIA card has no lane for one.
+        a.status.gpu_ghz = None;
+        assert!(look(&mut a, &mut m, at(pt(x, lane))).find("2.1 GHz").is_some(), "the record still knows it");
+        a.preview.as_mut().unwrap().usual.iter_mut().for_each(|d| d.gpu = f32::NAN);
+        let sheet = look(&mut a, &mut m, at(pt(x, lane + 20.0)));
+        assert!(sheet.find("4.4 GHz").is_some() && !sheet.has("2.1 GHz"));
     }
 
     #[test]

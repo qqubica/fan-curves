@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use fan_core::cooling::Cooling;
 use fan_core::insight::{self, Facts, Finding};
 use fan_core::proto::{Inventory, Recent};
-use fan_core::store;
+use fan_core::store::{self, col};
 use fan_core::whatif::{self, Recorded, Stats};
 use fan_core::{DieTemps, Profile};
 
@@ -65,12 +65,22 @@ pub struct Answer {
     pub changed: Option<Stats>,
     /// The run of the changed settings.
     pub ghost: Option<Ghost>,
-    /// Share of the time per whole degree of the average, from 0° up, with
-    /// the settled settings.
-    pub usual: Vec<f32>,
+    /// One for each whole degree of the average, from 0° up, with the settled
+    /// settings.
+    pub usual: Vec<Degree>,
     pub peak: f32,
     /// False when the record does not tell how well these fans cool.
     pub measured: bool,
+}
+
+/// What the PC did while the average was at one whole degree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Degree {
+    /// Share of the time.
+    pub share: f32,
+    /// Mean clocks in GHz; NaN = not known, or for a moment only.
+    pub cpu: f32,
+    pub gpu: f32,
 }
 
 pub struct Ghost {
@@ -82,6 +92,8 @@ pub struct Ghost {
 const PREVIEW_SECONDS: f64 = 7.0 * 86_400.0;
 /// A record this old is read again.
 const REFRESH_SECONDS: f64 = 900.0;
+/// The mean of a clock over less than this says nothing.
+const LEAST_SECONDS: f64 = 10.0;
 
 #[derive(Default)]
 struct Desk {
@@ -156,20 +168,28 @@ struct Week {
     read_at: f64,
     record: Recorded,
     t: Arc<Vec<f64>>,
+    /// CPU and GPU, in MHz; 0 = not known.
+    clocks: [Vec<u16>; 2],
     cooling: Cooling,
-    settled: Option<(String, Stats, Vec<f32>, f32)>,
+    settled: Option<(String, Stats, Vec<Degree>, f32)>,
 }
 
 impl Week {
     fn read(q: &Question, now: f64) -> Option<Self> {
         let (i, newest) = (q.channel, q.newest());
         let ch = newest.channels.get(i)?;
+        let clocks = [col::CPU_CLOCK, col::GPU_CLOCK];
         let names = Recorded::columns(newest, i);
-        let s = store::read(&q.dir, now - PREVIEW_SECONDS, now + 60.0, |n| names.iter().any(|w| w == n));
+        let want = |n: &str| clocks.contains(&n) || names.iter().any(|w| w == n);
+        let s = store::read(&q.dir, now - PREVIEW_SECONDS, now + 60.0, want);
         let (record, cooling) = Recorded::read(&s, newest, i, &q.inventory.controls)?;
+        // A NaN becomes 0.
+        let mhz =
+            |name| s.column(name).map_or(vec![0; s.len()], |c| c.iter().map(|v| (v * 1000.0).round() as u16).collect());
         Some(Self {
             key: (q.era, q.dir.clone(), i, ch.sensor_ids.clone(), ch.control_ids.clone()),
             read_at: now,
+            clocks: clocks.map(mhz),
             t: Arc::new(s.t),
             cooling,
             record,
@@ -190,13 +210,7 @@ fn answer(q: &Question, memory: &mut Option<Week>, now: f64) -> Option<Answer> {
     let settings = serde_json::to_string(&(ch, app_part(&q.settled))).unwrap_or_default();
     if week.settled.as_ref().is_none_or(|(s, ..)| *s != settings) {
         let run = whatif::replay(&week.record, &week.cooling, ch, &q.settled);
-        let mut usual = vec![0.0f32; 111];
-        for (i, a) in run.average.iter().enumerate().filter(|(_, a)| !a.is_nan()) {
-            let next = week.t.get(i + 1).map_or(0.0, |t| (t - week.t[i]).min(5.0));
-            usual[(a.round().max(0.0) as usize).min(110)] += next as f32;
-        }
-        let total: f32 = usual.iter().sum();
-        usual.iter_mut().for_each(|u| *u /= total.max(1.0));
+        let usual = by_degree(&week.t, &run.average, &week.clocks);
         week.settled = Some((settings, run.stats, usual, run.stats.peak_c as f32));
     }
     let (_, settled, usual, peak) = week.settled.clone()?;
@@ -215,7 +229,57 @@ fn answer(q: &Question, memory: &mut Option<Week>, now: f64) -> Option<Answer> {
     })
 }
 
+/// Sort the recorded time by the whole degree that the average had.
+fn by_degree(t: &[f64], average: &[f32], clocks: &[Vec<u16>; 2]) -> Vec<Degree> {
+    #[derive(Clone, Copy, Default)]
+    struct Sum {
+        seconds: f64,
+        /// For each clock: the seconds in which it is known, and its cycles.
+        known: [f64; 2],
+        cycles: [f64; 2],
+    }
+    let mut sums = [Sum::default(); 111];
+    for (i, a) in average.iter().enumerate().filter(|(_, a)| !a.is_nan()) {
+        let next = t.get(i + 1).map_or(0.0, |next| (next - t[i]).min(5.0));
+        let sum = &mut sums[(a.round().max(0.0) as usize).min(110)];
+        sum.seconds += next;
+        for (k, clock) in clocks.iter().enumerate().filter(|(_, c)| c[i] > 0) {
+            sum.known[k] += next;
+            sum.cycles[k] += next * f64::from(clock[i]) / 1000.0;
+        }
+    }
+    let total = sums.iter().map(|s| s.seconds).sum::<f64>().max(1.0);
+    let mean = |s: &Sum, k: usize| if s.known[k] < LEAST_SECONDS { f32::NAN } else { (s.cycles[k] / s.known[k]) as f32 };
+    sums.iter().map(|s| Degree { share: (s.seconds / total) as f32, cpu: mean(s, 0), gpu: mean(s, 1) }).collect()
+}
+
 /// The settings that apply to every channel, without the channels.
 fn app_part(p: &Profile) -> Profile {
     Profile { channels: Vec::new(), names: Default::default(), name: String::new(), ..p.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_degree_knows_its_time_and_its_clocks() {
+        // Two hours at 40°, one at 60°, 5 s at 80°. For the first hour nobody
+        // recorded a clock, and the GPU was asleep at 60°.
+        let n = 3 * 3600 + 5;
+        let t: Vec<f64> = (0..=n).map(f64::from).collect();
+        let average: Vec<f32> = (0..=n).map(|i| [40.4, 39.6, 60.0, 80.0][i as usize / 3600]).collect();
+        let cpu = (0..=n).map(|i| if i < 3600 { 0 } else { 4000 + 1000 * (i % 2) as u16 }).collect();
+        let gpu = (0..=n).map(|i| if (3600..7200).contains(&i) { 2800 } else { 0 }).collect();
+        let d = by_degree(&t, &average, &[cpu, gpu]);
+        let shares: f32 = d.iter().map(|d| d.share).sum();
+        assert!((d[40].share - 2.0 * d[60].share).abs() < 1e-6 && (shares - 1.0).abs() < 1e-5);
+        assert!((d[40].cpu - 4.5).abs() < 1e-3 && (d[40].gpu - 2.8).abs() < 1e-3, "the hour without clocks does not count");
+        assert!((d[60].cpu - 4.5).abs() < 1e-3 && d[60].gpu.is_nan());
+        assert!(d[80].share > 0.0 && d[80].cpu.is_nan(), "5 s are not enough for a mean");
+        assert_eq!(d[50].share, 0.0);
+        // A PC that was off counts for five seconds, not for the night.
+        let d = by_degree(&[0.0, 30_000.0, 30_005.0], &[40.0, 60.0, f32::NAN], &[vec![0; 3], vec![0; 3]]);
+        assert_eq!((d[40].share, d[60].share), (0.5, 0.5));
+    }
 }

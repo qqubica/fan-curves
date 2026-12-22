@@ -1,28 +1,29 @@
-//! The curve, and the machine on it: where the temperature is, where it has
-//! been in the last week, and which steps it never reached.
+//! The curve, and the machine on it: where the temperature is, and which steps
+//! it never reached. `usual` draws what lies under it.
 
 use fan_core::{journal, ChannelConfig, CurvePoint, FanCurve, OutputReason};
 
 use super::parts::{number, plate};
+use super::usual;
 use crate::app::App;
 use crate::paint::*;
 use crate::theme::*;
 use crate::ui::{id, Cursor, Id, Key, Ui};
 
-const COLD: f32 = 20.0;
-const WARM: f32 = 100.0;
+pub const COLD: f32 = 20.0;
+pub const WARM: f32 = 100.0;
 /// So near counts as on the point.
 const REACH: f32 = 15.0;
 const MOST_POINTS: usize = 12;
 const LEAST_POINTS: usize = 2;
 
 #[derive(Clone, Copy)]
-struct Plot {
-    r: Rect,
+pub struct Plot {
+    pub r: Rect,
 }
 
 impl Plot {
-    fn x(&self, temp: f32) -> f32 {
+    pub fn x(&self, temp: f32) -> f32 {
         self.r.x + (temp - COLD) / (WARM - COLD) * self.r.w
     }
 
@@ -50,10 +51,12 @@ fn point_id(channel: usize, i: usize) -> Id {
 pub fn draw(ui: &mut Ui, app: &mut App, mut r: Rect) {
     let scale = r.take_left(34.0);
     let axis = r.take_bottom(20.0);
+    let lanes = r.take_bottom(usual::height(app));
     let plot = Plot { r: rect(r.x, r.y + 6.0, r.w - 2.0, r.h - 6.0) };
     grid(ui, plot, scale, axis);
     let Some(ch) = app.config().cloned() else { return };
-    usual(ui, app, plot);
+    let at = looked_at(ui, app, plot, lanes, &ch);
+    usual::draw(ui, app, plot, lanes, at);
     let peak = app.preview.as_ref().filter(|a| a.channel == app.channel && a.hours >= 24.0).map(|a| a.peak);
     if let Some(old) = app.draft.as_ref().and(app.profile.channels.get(app.channel)) {
         if old.points != ch.points {
@@ -65,9 +68,30 @@ pub fn draw(ui: &mut Ui, app: &mut App, mut r: Rect) {
     let busy = points(ui, app, plot, &ch, peak);
     machine(ui, app, plot);
     if !busy {
-        crosshair(ui, app, plot);
+        crosshair(ui, app, plot, lanes);
     }
     why(ui, app, plot);
+}
+
+/// The point of the curve that the pointer can take.
+fn near(ui: &Ui, plot: Plot, ch: &ChannelConfig) -> Option<usize> {
+    let m = ui.input.mouse?;
+    let far = |i: &usize| {
+        let p = plot.at(ch.points[*i].temp_c, ch.points[*i].percent);
+        (p.x - m.x).hypot(p.y - m.y)
+    };
+    (0..ch.points.len()).filter(|i| far(i) < REACH).min_by(|a, b| far(a).total_cmp(&far(b)))
+}
+
+/// The temperature that the hand or the pointer is at: the one of a point that
+/// it holds or can take, or the one under it.
+fn looked_at(ui: &Ui, app: &App, plot: Plot, lanes: Rect, ch: &ChannelConfig) -> Option<f64> {
+    let held = (0..ch.points.len()).find(|i| ui.held(point_id(app.channel, *i)));
+    if held.is_none() && ui.holding() && !ui.held(id("plot")) {
+        return None; // the hand is at something else
+    }
+    let under = || ui.input.mouse.filter(|_| ui.over(plot.r) || ui.over(lanes)).map(|m| plot.temp(m.x));
+    held.or_else(|| near(ui, plot, ch)).map(|i| ch.points[i].temp_c).or_else(under)
 }
 
 fn grid(ui: &mut Ui, plot: Plot, scale: Rect, axis: Rect) {
@@ -79,7 +103,7 @@ fn grid(ui: &mut Ui, plot: Plot, scale: Rect, axis: Rect) {
     }
     for temp in (20..=100).step_by(10) {
         let x = plot.x(temp as f32);
-        ui.p.line(pt(x, plot.r.y), pt(x, plot.r.bottom()), 1.0, HAIR.fade(0.7), Dash::Solid);
+        ui.p.line(pt(x, plot.r.y), pt(x, axis.y), 1.0, HAIR.fade(0.7), Dash::Solid);
         let align = match temp {
             20 => Align::Left,
             100 => Align::Right,
@@ -91,43 +115,6 @@ fn grid(ui: &mut Ui, plot: Plot, scale: Rect, axis: Rect) {
             Align::Center => rect(x - 20.0, axis.y + 5.0, 40.0, 14.0),
         };
         ui.p.text(label, &format!("{temp}°"), AXIS, QUIET, align);
-    }
-}
-
-/// Where the average has been: the taller, the longer. It lies under the
-/// curve like sediment.
-fn usual(ui: &mut Ui, app: &App, plot: Plot) {
-    let Some(a) = app.preview.as_ref().filter(|a| a.channel == app.channel && a.hours >= 1.0) else { return };
-    let most = a.usual.iter().copied().fold(0.0, f32::max);
-    if most <= 0.0 {
-        return;
-    }
-    let tall = plot.r.h * 0.24;
-    let w = plot.r.w / (WARM - COLD);
-    let mut told = None;
-    for temp in COLD as usize..=WARM as usize {
-        let share = a.usual[temp];
-        if share <= 0.0 {
-            continue;
-        }
-        // The square root, so that a rare hot hour is still seen.
-        let h = (share / most).sqrt() * tall;
-        let x = plot.x(temp as f32 - 0.5).max(plot.r.x);
-        let bar = rect(x + 0.5, plot.r.bottom() - h, w - 1.0, h);
-        let over = ui.over(rect(x, plot.r.bottom() - h.max(10.0), w, h.max(10.0)));
-        ui.p.fill(bar, 1.5, WHITE.alpha(if over { 0.26 } else { 0.105 }));
-        if over {
-            told = Some((temp, share, bar));
-        }
-    }
-    if let Some((temp, share, bar)) = told {
-        let days = a.days.round().max(1.0);
-        let share = if share < 0.01 { "less than 1%".into() } else { format!("{:.0}%", share * 100.0) };
-        let tip = format!(
-            "The average was at {temp}° for {share} of the last {}.",
-            if days < 2.0 { "day".into() } else { format!("{days:.0} days") }
-        );
-        ui.tip(id(("usual", temp)), bar, &tip);
     }
 }
 
@@ -213,11 +200,7 @@ fn split(points: &[Point], x: f32) -> (Vec<Point>, Vec<Point>) {
 /// one of them.
 fn points(ui: &mut Ui, app: &mut App, plot: Plot, ch: &ChannelConfig, peak: Option<f32>) -> bool {
     let places: Vec<Point> = ch.points.iter().map(|p| plot.at(p.temp_c, p.percent)).collect();
-    let far = |a: Point, b: Point| (a.x - b.x).hypot(a.y - b.y);
-    let near = ui.input.mouse.and_then(|m| {
-        let by = |a: &usize, b: &usize| far(places[*a], m).total_cmp(&far(places[*b], m));
-        (0..places.len()).filter(|i| far(places[*i], m) < REACH).min_by(by)
-    });
+    let near = near(ui, plot, ch);
     let mut busy = false;
     for (i, place) in places.iter().enumerate() {
         let id = point_id(app.channel, i);
@@ -353,19 +336,22 @@ fn machine(ui: &mut Ui, app: &App, plot: Plot) {
     ui.p.disc(c, 5.0, HEAT);
 }
 
-fn crosshair(ui: &mut Ui, app: &mut App, plot: Plot) {
+fn crosshair(ui: &mut Ui, app: &mut App, plot: Plot, lanes: Rect) {
     let id = id("plot");
     let t = ui.touch(id, plot.r);
-    let Some(m) = ui.input.mouse.filter(|_| t.over) else { return };
+    let below = ui.over(lanes) && !ui.holding();
+    let Some(m) = ui.input.mouse.filter(|_| t.over || below) else { return };
     let (temp, percent) = (plot.temp(m.x), plot.percent(m.y));
-    if ui.input.double {
-        add_point(app, temp, percent);
+    ui.p.line(pt(m.x, plot.r.y), pt(m.x, lanes.bottom()), 1.0, WHITE.alpha(0.22), Dash::Solid);
+    plate(ui, pt(m.x, lanes.bottom() + 12.0), Align::Center, &format!("{temp:.0}°"), STRONG);
+    if t.over {
+        if ui.input.double {
+            add_point(app, temp, percent);
+        }
+        ui.cursor = Cursor::Cross;
+        ui.p.line(pt(plot.r.x, m.y), pt(plot.r.right(), m.y), 1.0, WHITE.alpha(0.22), Dash::Solid);
+        plate(ui, pt(plot.r.x - 3.0, m.y), Align::Right, &format!("{percent:.0}%"), STRONG);
     }
-    ui.cursor = Cursor::Cross;
-    ui.p.line(pt(m.x, plot.r.y), pt(m.x, plot.r.bottom()), 1.0, WHITE.alpha(0.22), Dash::Solid);
-    ui.p.line(pt(plot.r.x, m.y), pt(plot.r.right(), m.y), 1.0, WHITE.alpha(0.22), Dash::Solid);
-    plate(ui, pt(m.x, plot.r.bottom() + 12.0), Align::Center, &format!("{temp:.0}°"), STRONG);
-    plate(ui, pt(plot.r.x - 3.0, m.y), Align::Right, &format!("{percent:.0}%"), STRONG);
 }
 
 /// Whether the pointer was over the curve in the last step.

@@ -1194,7 +1194,7 @@ The README pictures were made with
 
 ```
 fan-ui --sim --picture docs/screenshot.png channel 0 range 3600 tab journal scale 1.5 wait 5
-fan-ui --sim --picture docs/preview.png channel 2 range 86400 tab checkup scale 1.5 wait 8 drag 573,368,648,368
+fan-ui --sim --picture docs/preview.png channel 2 range 86400 tab checkup scale 1.5 wait 8 drag 573,346,648,346
 ```
 
 **The hidden start of the window was not taken over** (2026-12-22). The branch `slow-first-open` was written for the egui window of 0.4:
@@ -1225,3 +1225,27 @@ anything.)
 that have the C runtime inside, an installer that takes the programs beside it, and the licenses (`windows/package.ps1`). One fault was
 repaired on the way: a window that was opened while a fixed speed ran showed "until I say so", whatever really ended that speed, and the
 next move of the slider made it true.
+
+## 2026-12-22 — the speed of the CPU and the GPU under the curve (1.1.0)
+
+Kuba: "I like the average, I think, temperature and speed graph and its bars that I see on the main chart with fan curve adjustments. Add
+the CPU speed and GPU speed to it."
+
+The gray bars, the time that the average spent at each degree, got two lanes under them on the same axis: how fast the CPU and the GPU
+ran at that degree, and at the right how fast they run now.
+
+- *Clocks, and both in every channel.* On 2026-12-16 "CPU speed" had been taken for a load in percent, and Kuba corrected it: "the run speed
+  the ghz". In the history a channel shows only the clock of what its fans cool. Under the curve it shows both, because the temperature
+  is there to be explained: the CPU cooler of this PC follows a sensor on the board, and in the first hour of record the CPU ran at
+  4.8 to 4.9 GHz at every degree from 43 to 53, while the GPU went from 1.7 to 2.8 GHz.
+- *The mean, over the same moments as the gray bar.* Both come from the replay with the settings in force, so the three bars of a degree
+  belong together. The mean of a GPU is often a speed that it hardly ever runs at (it idles or works), but how it rises with the
+  temperature is what one looks for.
+- *One scale for both lanes*, five pixels for a GHz. With a scale for each, the two needed numbers, and those had no place: after a cold
+  start there are bars from 22° on, under any label at the left. Seen on a copy of the recorded week with invented clocks, through the
+  relay described above.
+- *Ten seconds make a mean.* With a minute the lanes had holes at rare temperatures, and a hole looks like a fault.
+- *The window grew* by 32 pixels, the simple one by 60. The plot of the curve went from 318 to 285.
+
+The clocks of a week cost the window 2.4 MB at most: whole MHz in 16 bits. They are recorded since 1.0.0, so on this PC the lanes know
+nothing from before 2026-12-22, 09:54; the logs of 0.4 have no clocks.

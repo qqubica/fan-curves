@@ -14,7 +14,7 @@ work.rs  ──news──►   state       what it      widgets       shapes, te
 | `app` | the state and what the buttons do. Requests go into `outbox`, work for the other thread into `jobs` |
 | `link` | two connections: one waits for the next tick, the other carries commands |
 | `work`, `history` | reading the recorded files, previews, the checkup; one pixel column of history at a time |
-| `view` | `sidebar`, `channel` (fans, numbers), `curve`, `past` (history), `panel` (four tabs), `parts` |
+| `view` | `sidebar`, `channel` (fans, numbers), `curve`, `usual` (the bars under it), `past` (history), `panel` (four tabs), `parts` |
 | `ui` | immediate-mode widgets, focus, tips, motion. `ui::testing` has a painter for tests |
 | `win` | `window` (messages, frame), `canvas` (Direct2D), `picture` (PNG without a window), `sim` |
 
@@ -50,17 +50,17 @@ command line.
   warning or a setting. All tokens are in `theme.rs`; no view has a color or a size of text of its own.
 - Two faces: Bahnschrift (`Face::Dial`) for numbers and names, Segoe UI Variable for sentences. No capitals for labels, no title
   above a title.
-- **The curve is drawn over what happened**: the gray bars are where the average was in the last week, the steps above its peak are
-  dim ("not reached in 6 days, highest 54°"), the dotted line is a setting that the fans do not follow (zero snap, floor, a card's
-  minimum).
-- **One scale per picture.** Temperature, speed and clocks are three lanes over one time axis, never three scales in one plot. Lines
-  differ by width and dash, not by color.
+- **The curve is drawn over what happened**: the gray bars are where the average was in the last week, and two lanes of bars under them
+  are how fast the CPU and the GPU ran then. The steps above the peak are dim ("not reached in 6 days, highest 54°"), the dotted line is a
+  setting that the fans do not follow (zero snap, floor, a card's minimum).
+- **One scale per picture.** What has another unit gets a lane of its own on the same axis, never a second scale in one plot: temperature,
+  speed and clocks over time in the history, the clocks over temperature under the curve. Lines differ by width and dash, not by color.
 - **Dragging shows the consequences**: the old curve as a ghost, the four numbers as "before → after", and the changed run over the
   recorded one in the history. It stays for 45 s after the hand has let go. "~" before a number means that the record does not tell
   how well these fans cool (`Answer::measured`).
 - Sentences explain, in tooltips; the panel itself has names and numbers only. A group that is off is dim and can still be set.
 - Text says what is, in the words of the person: "a fan stands still", "the curves drive the fans". `journal::why` has the reasons.
-- **One size per mode** (`view::size`: 1336 × 868, simple 1024 × 724), no resizing. Developer mode is the default, and the window
+- **One size per mode** (`view::size`: 1336 × 900, simple 1024 × 784), no resizing. Developer mode is the default, and the window
   remembers its mode and place in `window.json`.
 
 ## The parts
@@ -68,6 +68,11 @@ command line.
 - **Curve**: drag (starts after 3 px, moves from where the point was), double-click adds, right-click removes; arrows and Delete on a
   focused point (Shift = 5). Whole degrees and percent, points at least 1° apart, 2 to 12 of them. The crosshair follows the pointer
   on both axes (`docs/lessons/free-curve-hover.md`).
+- **What is usual** (`usual`): for each whole degree of the average its share of the time and the mean clock of the CPU and the GPU,
+  `work::by_degree`, from the same replay as the four numbers. "Speed" of a CPU or GPU is its clock in GHz: Kuba's word, never a load in
+  percent. Both lanes have the same pixels for a GHz, so they need no scale; the number at the right is the speed now. Every channel has
+  both lanes; a PC without an NVIDIA card has none for the GPU. A degree without a known clock is a hole. The pointer, or the point in the
+  hand, lights up all bars of its degree.
 - **The four numbers** under it come from `whatif::replay` on the last seven days, in the worker. A new question replaces a waiting
   one, so a drag never queues up work.
 - **History**: 10 minutes to 30 days. The last 26 hours are in memory tick by tick; the month in cells of one minute, read when it is
@@ -85,10 +90,11 @@ command line.
 ## Looking at a change
 
 ```
-fan-ui --sim --picture out.png channel 2 range 21600 tab checkup drag 573,371,615,371
+fan-ui --sim --picture out.png channel 2 range 21600 tab checkup drag 573,346,615,346
 ```
 
-draws the real window into a file, without a window, and works while the screen is off. The options are at the top of
+draws the real window into a file, without a window, and works while the screen is off. A debug build simulates 20 minutes of past, a
+release build a whole day; without `--sim` it is the picture of the running daemon, and nothing is changed as long as nothing is clicked. The options are at the top of
 `win/picture.rs` (also `mouse`, `click`, `double`, `type` with `<` for Backspace, `tabs`, `scale`, `simple`). The tests in `view/mod.rs` use the window like
 a person: they look for a word on the screen and click it. Add to them when you add something that can be clicked.
 
