@@ -10,7 +10,9 @@ Hardware facts and observations of the PC that this program was built for. The r
   board. So the average of the CPU cooler never went above 54°, and the steps of its curve at 70, 85, 88 and 92° have never come: under
   full load the cooler runs at 40 %. The choice is Kuba's (found in the profile on 2026-12-16); the checkup of the window says it and
   offers to add the CPU itself. Until version 1.0 "Stop all fans" and a slow fixed speed had no protection for a hot CPU because of this;
-  now they watch the CPU's own temperature.
+  now they watch the CPU's own temperature. The BIOS does see the CPU: in a pause with the CPU at 90° (2026-12-22) it ran the cooler at
+  1,540 rpm, where the curve of the profile asked for 40 %, 705 rpm. A minute later a new load had the CPU at 96° while the average of the
+  board sensor was still 41°: the cooler stayed at 7 % for 23 s of that and reached 40 % after 1 min 40 s.
 - The slot that other tools call "PCH" (`temperature/3`) equals Tctl: it is the CPU, read by the board. The names come from another
   maker's board. The chip has a table of what each slot measures, and the daemon reads it since version 1.0.
 - **System Fan #1 (`control/2`) is well.** At 20 % it turns at 285 to 306 rpm, and the board reads 0 below 293. It read 0 for 16.8 hours
@@ -21,7 +23,7 @@ Hardware facts and observations of the PC that this program was built for. The r
   and it kept them turning for 57 % of that time, at 29° as well. In 145 recorded hours the curve told them to start 754 times (125 a
   day), and they started from a standstill 549 times (91 a day).
 - The old daemon ticked every 1.6 s instead of every second (100 ms of waiting for each header), and under load there were gaps of 9 to
-  10 s without a tick.
+  10 s without a tick. Version 1.0 runs here since 2026-12-22 and keeps one tick a second with every CPU thread busy.
 - **BIOS: every fan header explicitly on PWM, never Auto** (the water-pump
   header has its own menu entry). Auto re-probes at boot and can pick DC,
   where low duties sit below stall voltage. If a low-duty fault reappears,

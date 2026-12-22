@@ -52,7 +52,8 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
 ## The daemon
 
 - `fan-daemon --help` lists the commands. `--journal [HOURS]` prints what happened, `--export [HOURS]` the
-  history as CSV. The self-tests bind the socket first, so they cannot run beside a daemon.
+  history as CSV. It reads the files, so the last ten minutes can be missing. The self-tests bind the socket
+  first, so they cannot run beside a daemon.
 - **`--check`** (`check.rs`) asks a running daemon whether it really drives the fans and believes the chip, not
   the daemon: for twelve ticks in a row every command must be what was read back, and every output must follow it.
   The installer keeps an update only when it passes. A fan that stands still does not fail it; that is a matter
