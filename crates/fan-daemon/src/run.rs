@@ -337,14 +337,16 @@ fn awake_seconds() -> f64 {
 fn live_through_a_day(engine: &mut FanEngine<Backend>, record: &mut Record) -> f64 {
     let seconds: u32 = if cfg!(debug_assertions) { 1200 } else { 86_400 };
     let start = unix_now() - f64::from(seconds);
-    for s in 0..seconds {
-        let channels = engine.tick(s.into());
-        let t = start + f64::from(s);
-        for (kind, note) in engine.take_notes() {
-            record.event(t, kind, note);
+    record.in_one_go(|record| {
+        for s in 0..seconds {
+            let channels = engine.tick(s.into());
+            let t = start + f64::from(s);
+            for (kind, note) in engine.take_notes() {
+                record.event(t, kind, note);
+            }
+            record.tick(t, engine.backend(), &channels);
         }
-        record.tick(t, engine.backend(), &channels);
-    }
+    });
     seconds.into()
 }
 

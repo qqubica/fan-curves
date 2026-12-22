@@ -12,6 +12,7 @@
 //! every second never lets the drive go idle. The UI reads the files itself,
 //! which keeps the decoding out of the elevated process.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -68,6 +69,9 @@ pub struct Recorder {
     columns: Vec<Column>,
     /// Write chunks to the files; off = only the last minutes, in memory.
     pub on_disk: bool,
+    /// Chunks that wait for [`release`](Self::release), by day; None = each
+    /// goes to its file at once.
+    held: Option<BTreeMap<i64, Vec<u8>>>,
     /// The day file this session has written to (and so has checked).
     checked: Option<i64>,
     /// Why the last chunk is lost. A full disk must never take the fans down,
@@ -78,7 +82,16 @@ pub struct Recorder {
 impl Recorder {
     pub fn open(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
-        Self { dir, start: 0.0, times: Vec::new(), columns: Vec::new(), on_disk: true, checked: None, trouble: None }
+        Self {
+            dir,
+            start: 0.0,
+            times: Vec::new(),
+            columns: Vec::new(),
+            on_disk: true,
+            held: None,
+            checked: None,
+            trouble: None,
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -145,11 +158,33 @@ impl Recorder {
             return;
         }
         let day = day_of(self.start);
+        let bytes = encode(self.start, &self.times, &self.columns);
+        self.drop_waiting();
+        match &mut self.held {
+            Some(held) => held.entry(day).or_default().extend(bytes),
+            None => self.write(day, &bytes),
+        }
+    }
+
+    /// Collect the finished chunks from now on, for a stretch that is lived
+    /// faster than the clock. What waits is lost in a crash, so this is
+    /// nothing for a real record.
+    pub fn hold(&mut self) {
+        self.held.get_or_insert_default();
+    }
+
+    /// Write what was collected, one file after the other, and every later
+    /// chunk at once again.
+    pub fn release(&mut self) {
+        for (day, bytes) in self.held.take().unwrap_or_default() {
+            self.write(day, &bytes);
+        }
+    }
+
+    fn write(&mut self, day: i64, bytes: &[u8]) {
         let path = day_path(&self.dir, day);
         let new_day = !path.exists();
-        let bytes = encode(self.start, &self.times, &self.columns);
-        let written = append(&path, &bytes, self.checked != Some(day));
-        self.drop_waiting();
+        let written = append(&path, bytes, self.checked != Some(day));
         // After an error the file can end in half a chunk: look again then.
         self.checked = written.is_ok().then_some(day);
         self.trouble = written.err().map(|e| e.to_string());
@@ -177,6 +212,7 @@ impl Recorder {
     /// Forget everything that was recorded.
     pub fn clear(&mut self) {
         self.drop_waiting();
+        self.held.iter_mut().for_each(BTreeMap::clear);
         for (_, path) in day_files(&self.dir) {
             let _ = fs::remove_file(path);
         }
@@ -185,6 +221,7 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        self.release();
         self.flush();
     }
 }
@@ -671,6 +708,30 @@ mod tests {
         drop(r); // writes the rest
         assert_eq!(read(&dir, T0, T0 + 1e6, |_| true).len(), 1500);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunks_that_waited_are_the_same_files() {
+        let write = |name: &str, held: bool| {
+            let dir = scratch(name);
+            let mut r = Recorder::open(dir.clone());
+            if held {
+                r.hold();
+            }
+            fill(&mut r, T0 + 82_000.0, 5000); // over midnight, UTC
+            assert_eq!(is_empty(&dir), held);
+            r.release();
+            assert_eq!(r.waiting().len(), 200, "what is no whole chunk yet stays in memory");
+            fill(&mut r, T0 + 87_000.0, 700);
+            drop(r);
+            let files: Vec<(i64, Vec<u8>)> =
+                day_files(&dir).into_iter().map(|(day, path)| (day, fs::read(path).unwrap())).collect();
+            let _ = fs::remove_dir_all(&dir);
+            files
+        };
+        let at_once = write("at-once", false);
+        assert_eq!(at_once.len(), 2);
+        assert!(at_once == write("held", true));
     }
 
     #[test]

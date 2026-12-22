@@ -52,6 +52,17 @@ impl Record {
         self.journal.on_disk = on;
     }
 
+    /// Do something that lives faster than the clock, and write what it brought
+    /// once, at its end.
+    pub fn in_one_go<R>(&mut self, live: impl FnOnce(&mut Self) -> R) -> R {
+        self.store.hold();
+        self.journal.hold();
+        let out = live(self);
+        self.store.release();
+        self.journal.release();
+        out
+    }
+
     /// Write down one tick, and in words what it brought.
     pub fn tick<B: HardwareBackend>(&mut self, t: f64, hw: &B, channels: &[ChannelStatus]) {
         let sensors = || hw.sensors().iter().filter(|s| s.kind == SensorKind::Temp);

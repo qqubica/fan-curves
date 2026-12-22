@@ -69,6 +69,9 @@ pub struct Journal {
     next: u64,
     /// Write lines to the file; off = keep them in memory only.
     pub on_disk: bool,
+    /// Lines that wait for [`release`](Self::release); None = each goes to
+    /// the file at once.
+    held: Option<String>,
     /// The last line could not be written.
     failed: bool,
 }
@@ -77,7 +80,7 @@ impl Journal {
     pub fn open(dir: &Path) -> Self {
         let _ = fs::create_dir_all(dir);
         let path = dir.join(FILE);
-        let mut me = Self { path, recent: VecDeque::new(), next: 1, on_disk: true, failed: false };
+        let mut me = Self { path, recent: VecDeque::new(), next: 1, on_disk: true, held: None, failed: false };
         for e in tail(&me.path, 200_000) {
             me.remember(e);
         }
@@ -94,22 +97,45 @@ impl Journal {
 
     pub fn add(&mut self, e: Event) {
         if self.on_disk {
-            let failed = self.write(&e).is_err();
-            if failed && !self.failed {
-                // Said where it can still be read: in memory.
-                let text = "the journal cannot be written; it is only kept until the program ends".into();
-                self.remember(Event { t: e.t, kind: Kind::Fault, channel: None, text });
+            let line = serde_json::to_string(&e).expect("an event serializes") + "\n";
+            match &mut self.held {
+                Some(held) => held.push_str(&line),
+                None => self.write(e.t, line),
             }
-            self.failed = failed;
         }
         self.remember(e);
     }
 
-    fn write(&self, e: &Event) -> std::io::Result<()> {
+    /// Collect the lines from now on, for a stretch that is lived faster than
+    /// the clock: opening the file for every line takes longer than all the
+    /// rest of a simulated day. What waits is lost in a crash, so this is
+    /// nothing for a journal of real events.
+    pub fn hold(&mut self) {
+        self.held.get_or_insert_default();
+    }
+
+    /// Write what was collected, and every later line at once again.
+    pub fn release(&mut self) {
+        if let Some(lines) = self.held.take().filter(|lines| !lines.is_empty()) {
+            let t = self.recent.back().map_or(0.0, |(_, e)| e.t);
+            self.write(t, lines);
+        }
+    }
+
+    fn write(&mut self, t: f64, lines: String) {
+        let failed = self.append(lines).is_err();
+        if failed && !self.failed {
+            // Said where it can still be read: in memory.
+            let text = "the journal cannot be written; it is only kept until the program ends".into();
+            self.remember(Event { t, kind: Kind::Fault, channel: None, text });
+        }
+        self.failed = failed;
+    }
+
+    fn append(&self, mut lines: String) -> std::io::Result<()> {
         if fs::metadata(&self.path).is_ok_and(|m| m.len() > MAX_BYTES) {
             let _ = fs::rename(&self.path, self.path.with_file_name(OLD_FILE));
         }
-        let mut line = serde_json::to_string(e).expect("an event serializes") + "\n";
         let mut f = fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path)?;
         // A power cut can have torn the last line. It must not take this one
         // with it.
@@ -119,9 +145,9 @@ impl Journal {
             f.read_exact(&mut last)?;
         }
         if last != *b"\n" {
-            line.insert(0, '\n');
+            lines.insert(0, '\n');
         }
-        f.write_all(line.as_bytes())
+        f.write_all(lines.as_bytes())
     }
 
     /// Number of the newest entry.
@@ -324,6 +350,27 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         j.add(e(13.0));
         assert_eq!(read(&dir, 0.0, 20.0), [e(13.0)], "and on disk again when it can");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lines_that_waited_are_the_same_lines() {
+        let dir = std::env::temp_dir().join(format!("fan-curves-journal-held-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let e = |t: u32| Event { t: t.into(), kind: Kind::System, channel: None, text: format!("event {t}") };
+        let write = |name: &str, held: bool| {
+            let mut j = Journal::open(&dir.join(name));
+            if held {
+                j.hold();
+            }
+            (0..500).for_each(|t| j.add(e(t)));
+            assert_eq!(read(&dir.join(name), 0.0, 1e9).len(), if held { 0 } else { 500 });
+            j.release();
+            j.add(e(500));
+            assert_eq!(j.last(), 501);
+            fs::read(dir.join(name).join(FILE)).unwrap()
+        };
+        assert_eq!(write("at-once", false), write("held", true));
         let _ = fs::remove_dir_all(&dir);
     }
 
