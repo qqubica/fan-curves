@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::curve::FanCurve;
 
 /// The "MacBook feel":
@@ -32,7 +34,7 @@ pub struct ResponseFilter {
     /// Levels above 0 but strictly below this snap to 0 (0 = disabled).
     pub zero_snap_percent: f64,
 
-    samples: Vec<(f64, f64)>, // (time, temp)
+    window: Window,
     output: Option<f64>,
     target_level: Option<f64>,
     down_since: Option<f64>,
@@ -69,7 +71,7 @@ impl Default for ResponseFilter {
             slew_up_percent_per_sec: 8.0,
             slew_down_percent_per_sec: 8.0,
             zero_snap_percent: 0.0,
-            samples: Vec::new(),
+            window: Window::default(),
             output: None,
             target_level: None,
             down_since: None,
@@ -106,11 +108,7 @@ impl ResponseFilter {
 
     /// `now` is monotonic time in seconds (same clock every call).
     pub fn step(&mut self, now: f64, raw_temp: f64, curve: &FanCurve) -> f64 {
-        self.samples.push((now, raw_temp));
-        let cutoff = now - self.averaging_seconds;
-        self.samples.retain(|s| s.0 >= cutoff);
-
-        let avg = self.samples.iter().map(|s| s.1).sum::<f64>() / self.samples.len() as f64;
+        let avg = self.window.push(now, raw_temp, now - self.averaging_seconds);
         self.effective_temp = avg;
 
         self.curve_level = curve.evaluate(avg);
@@ -148,27 +146,14 @@ impl ResponseFilter {
                     // lower. The levels are the ones the fan can run at (after zero
                     // snap), so bands that the snap merges into 0 count as one step.
                     let level_with_margin = self.snap(curve.evaluate(avg + self.hysteresis_c));
-                    let mut below: Vec<f64> =
-                        curve.points().iter().map(|p| self.snap(p.percent)).filter(|level| *level < target).collect();
-                    below.sort_by(|a, b| b.total_cmp(a)); // highest first
-                    below.dedup();
-                    // Never ask for more steps than exist below the target: the
-                    // lowest level must always permit the drop, or the fan could
-                    // not stop from the low end of its curve.
-                    let need = (self.step_down_steps.max(1) as usize).min(below.len()).max(1);
-                    let steps_down = |level: f64| {
-                        if level < target {
-                            below.iter().filter(|l| **l >= level).count().max(1)
-                        } else {
-                            0
-                        }
-                    };
-                    if steps_down(level_at_avg) < need {
+                    let deep_enough = self.level_that_permits_a_drop(curve, target);
+                    let permits = |level: f64| level < target && deep_enough.is_none_or(|deep| level <= deep);
+                    if !permits(level_at_avg) {
                         // Lower, but not deep enough: stay, and do not run the clock.
                         self.down_since = None;
-                        self.step_depth_wait_level = below.get(need - 1).copied();
+                        self.step_depth_wait_level = deep_enough;
                     } else {
-                        let margin_clear = steps_down(level_with_margin) >= need;
+                        let margin_clear = permits(level_with_margin);
                         let down_since = *self.down_since.get_or_insert(now);
                         let held = now - down_since >= self.step_down_hold_seconds;
                         if held && margin_clear {
@@ -188,8 +173,7 @@ impl ResponseFilter {
 
         let target = self.target_level.unwrap_or(0.0);
         let mut output = self.output.unwrap_or(target);
-        let dt =
-            if self.samples.len() >= 2 { (now - self.samples[self.samples.len() - 2].0).clamp(0.05, 10.0) } else { 1.0 };
+        let dt = self.window.time_before().map_or(1.0, |before| (now - before).clamp(0.05, 10.0));
         if target > output {
             output = target.min(output + self.slew_up_percent_per_sec * dt);
         } else {
@@ -198,6 +182,26 @@ impl ResponseFilter {
         self.output = Some(output);
 
         output.clamp(0.0, 100.0)
+    }
+
+    /// The level `step_down_steps` distinct levels below `target`: the curve
+    /// must fall to it, or lower, before a step down may start. Where fewer
+    /// levels exist it is the lowest one, which must always permit the drop, or
+    /// the fan could not stop from the low end of its curve. None when the curve
+    /// has nothing below the target.
+    fn level_that_permits_a_drop(&self, curve: &FanCurve, target: f64) -> Option<f64> {
+        let next_below = |level: f64| {
+            let levels = curve.points().iter().map(|p| self.snap(p.percent));
+            let lower = levels.map(|l| if l < level { l } else { f64::NEG_INFINITY });
+            let highest = lower.fold(f64::NEG_INFINITY, |high, l| if l > high { l } else { high });
+            (highest > f64::NEG_INFINITY).then_some(highest)
+        };
+        let mut found = next_below(target)?;
+        for _ in 1..self.step_down_steps {
+            let Some(lower) = next_below(found) else { break };
+            found = lower;
+        }
+        Some(found)
     }
 
     fn snap(&self, level: f64) -> f64 {
@@ -209,7 +213,7 @@ impl ResponseFilter {
     }
 
     pub fn reset(&mut self) {
-        self.samples.clear();
+        self.window = Window::default();
         self.output = None;
         self.target_level = None;
         self.down_since = None;
@@ -224,10 +228,120 @@ impl ResponseFilter {
     }
 }
 
+/// The samples of the averaging window and their sum, so that the mean costs
+/// the same for every length of the window. (Adding them all up on every step
+/// was most of the time of a preview.)
+///
+/// The mean has the very bits that adding them up gives, always. So the sum is
+/// used only while it cannot be anything else: while every sample is a whole
+/// number of steps of 2^-30 of a degree. A float adds and takes away such
+/// numbers without rounding. Sensors count in halves or eighths of a degree, so
+/// theirs are. With any other sample in the window everything is added up on
+/// every step, as before.
+#[derive(Debug, Clone, Default)]
+struct Window {
+    samples: VecDeque<(f64, f64)>, // (time, temp)
+    sum: f64,
+    /// Something is in the window that the sum cannot follow: a temperature
+    /// between two steps, a time that went back.
+    odd: bool,
+}
+
+const STEPS_PER_DEGREE: f64 = (1u64 << 30) as f64;
+
+/// The next lower temperature that is a whole number of steps, for one that no
+/// sensor has measured. It is less than a billionth of a degree off.
+pub fn countable(temp: f64) -> f64 {
+    (temp * STEPS_PER_DEGREE) as i64 as f64 / STEPS_PER_DEGREE
+}
+
+impl Window {
+    /// So many samples of less than `HOTTEST` need no more than the 53 bits
+    /// that a float has.
+    const MOST: usize = 1 << 13;
+    const HOTTEST: f64 = (1 << 10) as f64;
+
+    fn fits(temp: f64) -> bool {
+        temp.abs() < Self::HOTTEST && countable(temp) == temp
+    }
+
+    /// Add a sample, drop those from before `cutoff`, and return the mean.
+    fn push(&mut self, now: f64, temp: f64, cutoff: f64) -> f64 {
+        let goes_back = self.samples.back().is_some_and(|last| last.0 > now);
+        self.odd |= goes_back || !Self::fits(temp) || self.samples.len() >= Self::MOST;
+        self.samples.push_back((now, temp));
+        if self.odd {
+            return self.add_up(cutoff);
+        }
+        self.sum += temp;
+        while let Some((_, old)) = self.samples.pop_front_if(|s| s.0 < cutoff) {
+            self.sum -= old;
+        }
+        self.sum / self.samples.len() as f64
+    }
+
+    fn add_up(&mut self, cutoff: f64) -> f64 {
+        self.samples.retain(|s| s.0 >= cutoff);
+        self.sum = self.samples.iter().map(|s| s.1).sum();
+        let fit = self.samples.len() <= Self::MOST && self.samples.iter().all(|s| Self::fits(s.1));
+        self.odd = !(fit && self.samples.iter().is_sorted_by(|a, b| a.0 <= b.0));
+        self.sum / self.samples.len() as f64
+    }
+
+    /// When the sample before the newest one came.
+    fn time_before(&self) -> Option<f64> {
+        self.samples.len().checked_sub(2).map(|i| self.samples[i].0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::curve::CurvePoint;
+    use crate::rng::Rng;
+
+    /// The mean as it was before there was a sum: everything added up.
+    fn added_up(samples: &mut Vec<(f64, f64)>, now: f64, temp: f64, cutoff: f64) -> f64 {
+        samples.push((now, temp));
+        samples.retain(|s| s.0 >= cutoff);
+        samples.iter().map(|s| s.1).sum::<f64>() / samples.len() as f64
+    }
+
+    #[test]
+    fn the_running_sum_is_the_sum() {
+        let mut rng = Rng::new(5);
+        // What a sensor counts in; the last one has any value.
+        for step in [0.125, 0.5, 1.0, 0.1, 0.0] {
+            let (mut window, mut all, mut now, mut running) = (Window::default(), Vec::new(), 0.0, 0);
+            for i in 0..60_000 {
+                now += 0.15 + rng.next_f64() * 1.5;
+                let mut temp = 20.0 + rng.next_f64() * 80.0;
+                if step > 0.0 {
+                    temp = (temp / step).round() * step;
+                }
+                // The setting can change at any moment.
+                let seconds = [90.0, 25.0, 300.0, 0.0][i / 5000 % 4];
+                // A clock that goes back, and values that are no temperature.
+                match i % 7000 {
+                    3000 => now -= 40.0,
+                    5000 => temp = f64::NAN,
+                    6000 => temp = 1e12,
+                    _ => {}
+                }
+                let mean = window.push(now, temp, now - seconds);
+                let truth = added_up(&mut all, now, temp, now - seconds);
+                assert!(
+                    mean.to_bits() == truth.to_bits() || (mean.is_nan() && truth.is_nan()),
+                    "{step}, {i}: {mean}, {truth}"
+                );
+                assert_eq!(window.samples.len(), all.len());
+                running += u32::from(!window.odd);
+            }
+            // Real sensors must have the fast way nearly all the time.
+            assert_eq!(running > 55_000, [0.125, 0.5, 1.0].contains(&step), "{step}: {running}");
+        }
+        assert!((countable(43.21) - 43.21).abs() < 1e-9 && countable(43.125) == 43.125);
+    }
 
     fn curve() -> FanCurve {
         FanCurve::new(&[
