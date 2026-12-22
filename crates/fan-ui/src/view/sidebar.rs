@@ -263,12 +263,25 @@ fn by_hand(ui: &mut Ui, app: &mut App, r: &mut Rect, on: bool) {
     );
 }
 
+/// The version, and what is not as usual. The window and the fan control are two programs: while they differ, each one says
+/// its own.
 fn foot(ui: &mut Ui, app: &App, r: &mut Rect) {
     let i = &app.inventory;
     if !i.ok {
         return;
     }
-    let mut lines = vec![(format!("Version {}", i.version), FAINT)];
+    let own = env!("CARGO_PKG_VERSION");
+    let mut lines = if i.version == own {
+        vec![(format!("Version {own}"), FAINT)]
+    } else {
+        let both = rect(r.x, r.bottom() - 34.0, r.w, 34.0);
+        ui.tip(
+            id("versions"),
+            both,
+            "This window and the fan control are two programs. Installing a version replaces both.",
+        );
+        vec![(format!("Fan control {}", i.version), QUIET), (format!("Window {own}"), QUIET)]
+    };
     if i.simulated {
         lines.push(("Simulation: no real fans".into(), QUIET));
     }

@@ -1246,6 +1246,8 @@ ran at that degree, and at the right how fast they run now.
   relay described above.
 - *Ten seconds make a mean.* With a minute the lanes had holes at rare temperatures, and a hole looks like a fault.
 - *The window grew* by 32 pixels, the simple one by 60. The plot of the curve went from 318 to 285.
+- *The window says its own version.* Kuba started the new window beside the installed 1.0.0 and took it for the old one, because its
+  foot said "Version 1.0.0": that was the version of the daemon. While the two programs differ, the foot now names both.
 
 The clocks of a week cost the window 2.4 MB at most: whole MHz in 16 bits. They are recorded since 1.0.0, so on this PC the lanes know
 nothing from before 2026-12-22, 09:54; the logs of 0.4 have no clocks.

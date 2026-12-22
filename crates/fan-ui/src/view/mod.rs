@@ -229,7 +229,7 @@ mod tests {
         };
         a.hear(News::Inventory(Box::new(Inventory {
             ok: true,
-            version: "1".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             sensors: vec![sensor("cpu", "CPU die"), sensor("b", "Board thermistor 0 (“CPU” in other tools)")],
             controls: ["f0", "f1", "f2", "g0", "spare"].map(|c| control(c.into())).into(),
             ..Default::default()
@@ -528,6 +528,16 @@ mod tests {
         assert!(sheet.has("stands still"));
         assert!(sheet.has("not found"), "g1 is in the settings and not in the PC");
         assert_eq!(a.link, Link::Up);
+    }
+
+    #[test]
+    fn a_window_beside_another_fan_control_says_both_versions() {
+        let own = env!("CARGO_PKG_VERSION");
+        let mut a = app();
+        assert!(look(&mut a, &mut Memory::default(), Input::default()).has(&format!("Version {own}")));
+        a.inventory.version = "0.9".into();
+        let sheet = look(&mut a, &mut Memory::default(), Input::default());
+        assert!(sheet.has(&format!("Window {own}")) && sheet.has("Fan control 0.9"));
     }
 
     #[test]
