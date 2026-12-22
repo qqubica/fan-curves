@@ -15,9 +15,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::clock;
+use crate::{clock, threads};
 
 /// Ticks per chunk: ten minutes.
 pub const CHUNK_TICKS: usize = 600;
@@ -330,43 +331,89 @@ impl Series {
 /// Read the columns that `want` accepts between two moments. Files or chunks
 /// that cannot be read are skipped: a hole in the record is not an error.
 pub fn read(dir: &Path, from: f64, to: f64, want: impl Fn(&str) -> bool) -> Series {
-    let mut out = Series::default();
+    let files = threads::each(&files_between(dir, from, to), |path| fs::read(path).unwrap_or_default());
+    let mut last = f64::NEG_INFINITY;
+    decode(&files, from, to, &mut last, &want)
+}
+
+/// The same, one file after the other, for a stretch that is too long to lie
+/// in memory as a whole. No moment comes twice.
+pub fn read_by_day(dir: &Path, from: f64, to: f64, want: impl Fn(&str) -> bool, mut take: impl FnMut(Series)) {
+    let mut last = f64::NEG_INFINITY;
+    for path in files_between(dir, from, to) {
+        let Ok(bytes) = fs::read(&path) else { continue };
+        take(decode(&[bytes], from, to, &mut last, &want));
+    }
+}
+
+fn files_between(dir: &Path, from: f64, to: f64) -> Vec<PathBuf> {
     // A chunk belongs to the day it starts in and can reach into the next.
     let days = day_of(from - 3600.0)..=day_of(to);
-    for (day, path) in day_files(dir) {
-        if !days.contains(&day) {
+    day_files(dir).into_iter().filter(|(day, _)| days.contains(day)).map(|(_, path)| path).collect()
+}
+
+/// The wanted columns of whole files. `last` is the newest moment that was read
+/// before, and then the newest one of these.
+fn decode(files: &[Vec<u8>], from: f64, to: f64, last: &mut f64, want: &impl Fn(&str) -> bool) -> Series {
+    /// Fewer values than this are unpacked before other threads have started.
+    const MANY: usize = 1 << 20;
+    struct Part<'a> {
+        columns: Vec<RawColumn<'a>>,
+        ticks: usize,
+        /// Those of its ticks that count.
+        keep: Range<usize>,
+    }
+    let mut out = Series::default();
+    let mut parts: Vec<Part> = Vec::new();
+    for (head, times) in threads::each(files, |bytes| heads_until(bytes, to)).into_iter().flatten() {
+        // A clock that was set back can repeat a stretch; the first wins.
+        let new = times.partition_point(|t| *t <= *last);
+        let Some(end) = times.last().filter(|end| **end >= from && new < times.len()) else { continue };
+        *last = *end;
+        let keep = new.max(times.partition_point(|t| *t < from))..times.partition_point(|t| *t <= to);
+        if keep.is_empty() {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else { continue };
-        let chunks = Chunks { bytes: &bytes };
-        for chunk in chunks {
-            let Some(head) = Head::parse(chunk) else { continue };
-            if head.start > to {
-                break;
+        // Nearly every chunk has the columns of the one before it.
+        let before = parts.last().map_or(&[][..], |p| &p.columns);
+        for (i, c) in head.columns.iter().enumerate() {
+            if before.get(i).is_none_or(|b| b.name != c.name) && !out.names.iter().any(|n| n == c.name) && want(c.name) {
+                out.names.push(c.name.to_string());
             }
-            let Some(times) = head.times() else { continue };
-            let at = |t: &i32| head.start + f64::from(*t) / 10.0;
-            // A clock that was set back can repeat a stretch; the first wins.
-            let again = out.t.last().map_or(0, |last| times.partition_point(|t| at(t) <= *last));
-            if times.last().is_none_or(|t| at(t) < from) || again == times.len() {
-                continue;
-            }
-            let columns: Vec<(&str, i32, Vec<i32>)> = head
-                .columns
-                .iter()
-                .filter(|c| want(c.name))
-                .filter_map(|c| Some((c.name, c.scale, unpack(c.data, times.len())?)))
-                .collect();
-            out.append(head.start, &times[again..], columns.iter().map(|(n, s, v)| (*n, *s, &v[again..])));
         }
+        out.t.extend_from_slice(&times[keep.clone()]);
+        parts.push(Part { columns: head.columns, ticks: times.len(), keep });
     }
-    out.trim_before(from);
-    let keep = out.t.partition_point(|t| *t <= to);
-    out.t.truncate(keep);
-    for c in &mut out.columns {
-        c.truncate(keep);
-    }
-    out
+    let len = out.t.len();
+    // None when not one chunk has it in good order.
+    let column = |name: &String| -> Option<Vec<f32>> {
+        let mut values: Vec<f32> = Vec::with_capacity(len + CHUNK_TICKS);
+        let (mut any, mut place) = (false, 0);
+        for part in &parts {
+            let begin = values.len();
+            if part.columns.get(place).is_none_or(|c| c.name != name) {
+                place = part.columns.iter().position(|c| c.name == name).unwrap_or(0);
+            }
+            let raw = part.columns.get(place).filter(|c| c.name == name);
+            if raw.and_then(|c| c.unpack_into(part.ticks, &mut values)).is_some() {
+                any = true;
+            } else {
+                // A gap of the same length.
+                values.truncate(begin);
+                values.resize(begin + part.ticks, f32::NAN);
+            }
+            values.truncate(begin + part.keep.end);
+            values.drain(begin..begin + part.keep.start);
+        }
+        any.then_some(values)
+    };
+    let columns = if len * out.names.len() < MANY {
+        out.names.iter().map(column).collect()
+    } else {
+        threads::each(&out.names, column)
+    };
+    let (names, columns) = out.names.into_iter().zip(columns).filter_map(|(n, c)| Some((n, c?))).unzip();
+    Series { t: out.t, names, columns }
 }
 
 /// The moment of the oldest record, if there is any.
@@ -503,6 +550,13 @@ fn sound_length(bytes: &[u8]) -> usize {
     bytes.len() - chunks.bytes.len()
 }
 
+/// The sound chunks of a file that start until `to`, and the times of their
+/// ticks.
+fn heads_until(bytes: &[u8], to: f64) -> Vec<(Head<'_>, Vec<f64>)> {
+    let heads = Chunks { bytes }.filter_map(Head::parse).take_while(|head| head.start <= to);
+    heads.filter_map(|head| head.times().map(|times| (head, times))).collect()
+}
+
 struct RawColumn<'a> {
     name: &'a str,
     scale: i32,
@@ -540,8 +594,27 @@ impl<'a> Head<'a> {
         Some(Self { start, ticks, times, columns })
     }
 
-    fn times(&self) -> Option<Vec<i32>> {
-        unpack(self.times, self.ticks)
+    fn times(&self) -> Option<Vec<f64>> {
+        let mut out = Vec::with_capacity(self.ticks);
+        unpack(self.times, self.ticks, |t, run| {
+            out.extend(std::iter::repeat_n(self.start + f64::from(t) / 10.0, run));
+        })?;
+        Some(out)
+    }
+}
+
+impl RawColumn<'_> {
+    /// None when it is damaged; `out` can have a part of it then.
+    fn unpack_into(&self, ticks: usize, out: &mut Vec<f32>) -> Option<()> {
+        let scale = self.scale as f32;
+        unpack(self.data, ticks, |v, run| {
+            let v = if v == NONE { f32::NAN } else { v as f32 / scale };
+            if run == 1 {
+                out.push(v);
+            } else {
+                out.resize(out.len() + run, v);
+            }
+        })
     }
 }
 
@@ -590,39 +663,50 @@ fn pack(values: &[i32]) -> Vec<u8> {
     out
 }
 
-fn unpack(bytes: &[u8], count: usize) -> Option<Vec<i32>> {
-    let mut out = Vec::with_capacity(count);
+/// Give `put` each value and how often it follows on itself, `count` values in
+/// all. None when the data is damaged.
+fn unpack(bytes: &[u8], count: usize, mut put: impl FnMut(i32, usize)) -> Option<()> {
     let mut last = 0i64;
     let mut at = bytes.iter();
-    while out.len() < count {
-        let (mut token, mut shift) = (0u64, 0u32);
-        loop {
-            let b = *at.next()?;
-            token |= u64::from(b & 0x7f).checked_shl(shift)?;
-            if b & 0x80 == 0 {
-                break;
+    let mut left = count;
+    while left > 0 {
+        let b = *at.next()?;
+        let mut token = u64::from(b & 0x7f);
+        if b & 0x80 != 0 {
+            let mut shift = 7u32;
+            loop {
+                let b = *at.next()?;
+                token |= u64::from(b & 0x7f).checked_shl(shift)?;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
             }
-            shift += 7;
         }
         let arg = token >> 2;
         match token & 3 {
             TOKEN_DELTA => {
                 last += (arg >> 1) as i64 ^ -((arg & 1) as i64);
-                out.push(i32::try_from(last).ok()?);
+                put(i32::try_from(last).ok()?, 1);
+                left -= 1;
             }
             kind => {
-                let run = usize::try_from(arg).ok().filter(|n| *n <= count - out.len())?;
-                let v = if kind == TOKEN_NONE { NONE } else { i32::try_from(last).ok()? };
-                out.resize(out.len() + run, v);
+                let run = usize::try_from(arg).ok().filter(|n| *n <= left)?;
+                put(if kind == TOKEN_NONE { NONE } else { i32::try_from(last).ok()? }, run);
+                left -= run;
             }
         }
     }
-    Some(out)
+    Some(())
 }
 
+/// Eight bytes at a time: every chunk is checked at every reading, and byte by
+/// byte that took a third of it.
 fn crc32(bytes: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut t = [0u32; 256];
+    /// The first table is the usual one; each further one is one more byte of
+    /// zeros behind it.
+    const TABLES: [[u32; 256]; 8] = {
+        let mut t = [[0u32; 256]; 8];
         let mut i = 0;
         while i < 256 {
             let mut c = i as u32;
@@ -631,12 +715,27 @@ fn crc32(bytes: &[u8]) -> u32 {
                 c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
                 k += 1;
             }
-            t[i] = c;
+            t[0][i] = c;
             i += 1;
+        }
+        let mut n = 1;
+        while n < 8 {
+            let mut i = 0;
+            while i < 256 {
+                t[n][i] = t[0][(t[n - 1][i] & 0xff) as usize] ^ (t[n - 1][i] >> 8);
+                i += 1;
+            }
+            n += 1;
         }
         t
     };
-    !bytes.iter().fold(!0u32, |c, b| TABLE[((c ^ u32::from(*b)) & 0xff) as usize] ^ (c >> 8))
+    let (eights, rest) = bytes.as_chunks::<8>();
+    let c = eights.iter().fold(!0u32, |c, b| {
+        let low = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let all = [low as u8, (low >> 8) as u8, (low >> 16) as u8, (low >> 24) as u8, b[4], b[5], b[6], b[7]];
+        all.iter().zip(TABLES.iter().rev()).fold(0, |c, (b, table)| c ^ table[usize::from(*b)])
+    });
+    !rest.iter().fold(c, |c, b| TABLES[0][((c ^ u32::from(*b)) & 0xff) as usize] ^ (c >> 8))
 }
 
 #[cfg(test)]
@@ -669,18 +768,26 @@ mod tests {
     #[test]
     fn crc_matches_the_known_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414F_A339);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    fn unpacked(bytes: &[u8], count: usize) -> Option<Vec<i32>> {
+        let mut out = Vec::new();
+        unpack(bytes, count, |v, run| out.resize(out.len() + run, v))?;
+        Some(out)
     }
 
     #[test]
     fn packing_round_trips_every_kind_of_run() {
         let v = vec![NONE, NONE, 0, 0, 0, 5, -5, NONE, -5, -5, i32::MAX, i32::MIN + 1, 7, 7];
-        assert_eq!(unpack(&pack(&v), v.len()).unwrap(), v);
-        assert_eq!(unpack(&pack(&[]), 0).unwrap(), Vec::<i32>::new());
+        assert_eq!(unpacked(&pack(&v), v.len()).unwrap(), v);
+        assert_eq!(unpacked(&pack(&[]), 0).unwrap(), Vec::<i32>::new());
         // Six hundred equal values cost a few bytes.
         assert!(pack(&[412; 600]).len() <= 4);
         // Damaged data is refused, not a panic or an endless loop.
-        assert_eq!(unpack(&[0x80, 0x80], 5), None);
-        assert_eq!(unpack(&[0xff, 0xff, 0xff, 0xff, 0x0f], 5), None);
+        assert_eq!(unpacked(&[0x80, 0x80], 5), None);
+        assert_eq!(unpacked(&[0xff, 0xff, 0xff, 0xff, 0x0f], 5), None);
     }
 
     #[test]

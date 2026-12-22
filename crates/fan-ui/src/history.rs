@@ -88,12 +88,17 @@ impl<'a> Columns<'a> {
     /// Sort the ticks between two moments into `n` cells.
     fn cells(&self, from: f64, to: f64, n: usize) -> Vec<Cell> {
         let mut out = vec![Cell::EMPTY; n];
+        self.sort_into(&mut out, from, to);
+        out
+    }
+
+    fn sort_into(&self, out: &mut [Cell], from: f64, to: f64) {
+        let n = out.len();
         let step = (to - from) / n as f64;
         for i in self.t.partition_point(|t| *t < from)..self.t.partition_point(|t| *t < to) {
             let at = (((self.t[i] - from) / step) as usize).min(n - 1);
             out[at].join(&self.cell(i));
         }
-        out
     }
 }
 
@@ -110,16 +115,11 @@ impl Coarse {
     pub fn load(dir: &Path, channel: usize, from: f64, to: f64) -> Self {
         let start = (from / COARSE_STEP).floor() * COARSE_STEP;
         let n = ((to - start) / COARSE_STEP).ceil().max(1.0) as usize;
-        let mut cells = Vec::with_capacity(n);
+        let end = start + n as f64 * COARSE_STEP;
+        let mut cells = vec![Cell::EMPTY; n];
         let prefix = format!("ch|{channel}|");
-        let mut at = 0;
-        while at < n {
-            let part = (n - at).min(1440);
-            let (a, b) = (start + at as f64 * COARSE_STEP, start + (at + part) as f64 * COARSE_STEP);
-            let day = store::read(dir, a, b, |c| c.starts_with(&prefix) || c.starts_with("c|"));
-            cells.extend(Columns::of(&day, channel).cells(a, b, part));
-            at += part;
-        }
+        let want = |c: &str| c.starts_with(&prefix) || c.starts_with("c|");
+        store::read_by_day(dir, start, end, want, |day| Columns::of(&day, channel).sort_into(&mut cells, start, end));
         Self { channel, start, cells }
     }
 
