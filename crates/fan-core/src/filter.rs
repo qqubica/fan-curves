@@ -190,16 +190,12 @@ impl ResponseFilter {
     /// the fan could not stop from the low end of its curve. None when the curve
     /// has nothing below the target.
     fn level_that_permits_a_drop(&self, curve: &FanCurve, target: f64) -> Option<f64> {
-        let next_below = |level: f64| {
-            let levels = curve.points().iter().map(|p| self.snap(p.percent));
-            let lower = levels.map(|l| if l < level { l } else { f64::NEG_INFINITY });
-            let highest = lower.fold(f64::NEG_INFINITY, |high, l| if l > high { l } else { high });
-            (highest > f64::NEG_INFINITY).then_some(highest)
-        };
-        let mut found = next_below(target)?;
+        // The highest first, and what the zero snap merges comes last, as 0.
+        let mut lower = curve.levels().iter().map(|l| self.snap(*l)).filter(|l| *l < target);
+        let mut found = lower.next()?;
         for _ in 1..self.step_down_steps {
-            let Some(lower) = next_below(found) else { break };
-            found = lower;
+            let Some(next) = lower.find(|l| *l < found) else { break };
+            found = next;
         }
         Some(found)
     }

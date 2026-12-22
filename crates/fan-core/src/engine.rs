@@ -230,6 +230,8 @@ pub struct FanEngine<B: HardwareBackend> {
     guard_trip: Option<GuardTrip>,
     /// One per channel, by index.
     controllers: Vec<ChannelController>,
+    /// The same, made anew when a setting has changed.
+    curves: Vec<FanCurve>,
     /// Last tick's readings, without impossible spikes.
     gates: HashMap<String, SpikeGate>,
     readings: HashMap<String, f64>,
@@ -268,6 +270,7 @@ impl<B: HardwareBackend> FanEngine<B> {
             cool_since: None,
             guard_trip: None,
             controllers: Vec::new(),
+            curves: Vec::new(),
             gates: HashMap::new(),
             readings: HashMap::new(),
             dies: DieTemps::default(),
@@ -770,10 +773,14 @@ impl<B: HardwareBackend> FanEngine<B> {
 
         // A changed fingerprint = a user edit landed since the last tick →
         // apply it on THIS tick, skipping holds and the slew glide.
-        if self.settings_changed() && self.profile.instant_apply_enabled {
+        let changed = self.settings_changed();
+        if changed && self.profile.instant_apply_enabled {
             for c in &mut self.controllers {
                 c.apply_now();
             }
+        }
+        if changed || self.curves.len() != n {
+            self.curves = self.profile.channels.iter().map(|ch| FanCurve::new(&ch.points)).collect();
         }
         self.step_heat_guard(dt);
 
@@ -798,8 +805,8 @@ impl<B: HardwareBackend> FanEngine<B> {
             let part =
                 highest([self.dies.cpu.filter(|_| cools.cpu), self.dies.gpu.filter(|_| cools.gpu)].into_iter().flatten());
             let decision = temp.map(|temp| {
-                let curve = FanCurve::new(&ch.points);
-                let mut d = self.controllers[i].step(now, temp, part, &curve, ch, &self.profile, drives);
+                let curve = &self.curves[i];
+                let mut d = self.controllers[i].step(now, temp, part, curve, ch, &self.profile, drives);
                 let guard = self.guard_floor[i];
                 if drives && guard > d.output {
                     d.reason = OutputReason::HeatGuard;

@@ -19,6 +19,8 @@ impl CurvePoint {
 #[derive(Debug, Clone)]
 pub struct FanCurve {
     points: Vec<CurvePoint>,
+    /// Every percent that the points have, once, the highest first.
+    levels: Vec<f64>,
 }
 
 const AXIS_MIN: f64 = 15.0;
@@ -26,13 +28,18 @@ const AXIS_MAX: f64 = 100.0;
 
 impl FanCurve {
     pub fn new(points: &[CurvePoint]) -> Self {
-        let mut c = Self { points: points.to_vec() };
+        let mut c = Self { points: points.to_vec(), levels: Vec::new() };
         c.normalize();
         c
     }
 
     pub fn points(&self) -> &[CurvePoint] {
         &self.points
+    }
+
+    /// The speeds that this curve can ask for, each once, the highest first.
+    pub fn levels(&self) -> &[f64] {
+        &self.levels
     }
 
     pub fn replace_points(&mut self, points: &[CurvePoint]) {
@@ -48,6 +55,7 @@ impl FanCurve {
         let min_t = if index > 0 { self.points[index - 1].temp_c + 1.0 } else { AXIS_MIN };
         let max_t = if index < self.points.len() - 1 { self.points[index + 1].temp_c - 1.0 } else { AXIS_MAX };
         self.points[index] = CurvePoint::new(temp_c.clamp(min_t, max_t), percent.clamp(0.0, 100.0));
+        self.sort_levels();
     }
 
     fn normalize(&mut self) {
@@ -56,6 +64,14 @@ impl FanCurve {
             p.temp_c = p.temp_c.clamp(AXIS_MIN, AXIS_MAX);
             p.percent = p.percent.clamp(0.0, 100.0);
         }
+        self.sort_levels();
+    }
+
+    fn sort_levels(&mut self) {
+        self.levels.clear();
+        self.levels.extend(self.points.iter().map(|p| p.percent));
+        self.levels.sort_unstable_by(|a, b| b.total_cmp(a));
+        self.levels.dedup();
     }
 
     /// The lowest level that keeps a fan running, when levels below `snap`
