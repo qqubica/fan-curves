@@ -95,6 +95,7 @@ pub struct App {
     /// Commands for all fans that the daemon has not answered. Until it has,
     /// its reports can be older than the click.
     unanswered: u32,
+    /// When the next fixed speed ends. Follows the one that runs.
     pub until: FixedUntil,
 
     pub history: History,
@@ -128,6 +129,8 @@ fn same(a: &Profile, b: &Profile) -> bool {
     a.name == b.name && a.changes_from(b).is_empty()
 }
 
+/// The choice "15 min".
+pub const TIME_LIMIT: FixedUntil = FixedUntil::Seconds(900.0);
 /// So long the preview compares with the settings before a change.
 const COMPARE_SECONDS: f64 = 45.0;
 const LOOK_AGAIN_SECONDS: f64 = 900.0;
@@ -246,6 +249,13 @@ impl App {
                     self.status.fixed_speed = shown.fixed_speed;
                     self.status.fixed_until = shown.fixed_until;
                     self.status.fans_stopped = shown.fans_stopped;
+                }
+                // Whoever has set the speed: another one must not end later.
+                if self.status.fixed_speed.is_some() {
+                    self.until = match self.status.fixed_until {
+                        FixedUntil::Seconds(_) => TIME_LIMIT,
+                        other => other,
+                    };
                 }
                 let last = self.status.channels.len().saturating_sub(1);
                 // An answer without channels says nothing about the choice.
@@ -862,6 +872,19 @@ mod tests {
         a.hear(News::Ack(Box::new(r), Ack { overrides: Some(Default::default()), ..Ack::done() }));
         assert_eq!(a.status.fixed_speed, None);
         assert!(a.hint.is_some(), "the guard refused it, and the window says so");
+    }
+
+    #[test]
+    fn a_new_window_takes_over_when_the_running_speed_ends() {
+        for (runs, choice) in [(FixedUntil::Cool, FixedUntil::Cool), (FixedUntil::Seconds(312.0), TIME_LIMIT)] {
+            let mut a = app();
+            assert_eq!(a.until, FixedUntil::Off);
+            let speed = |p, until| Status { ok: true, tick: 2, fixed_speed: p, fixed_until: until, ..Default::default() };
+            a.hear(News::Status(Box::new(speed(Some(60), runs))));
+            assert_eq!(a.until, choice);
+            a.hear(News::Status(Box::new(speed(None, FixedUntil::Off))));
+            assert_eq!(a.until, choice, "a speed that has ended leaves the choice alone");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use fan_core::journal::{self, Kind};
 use fan_core::{FixedUntil, Profile};
 
 use super::parts::{degrees, local, number};
-use crate::app::{App, Link};
+use crate::app::{App, Link, TIME_LIMIT};
 use crate::paint::*;
 use crate::theme::*;
 use crate::ui::{id, Cursor, Look, Scale, Slide, Ui};
@@ -215,7 +215,7 @@ const SPEEDS: Scale = Scale::Notches(&[
     0.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0,
 ]);
 const UNTIL: [(&str, FixedUntil); 3] =
-    [("I say so", FixedUntil::Off), ("15 min", FixedUntil::Seconds(900.0)), ("it is cool", FixedUntil::Cool)];
+    [("I say so", FixedUntil::Off), ("15 min", TIME_LIMIT), ("it is cool", FixedUntil::Cool)];
 
 fn by_hand(ui: &mut Ui, app: &mut App, r: &mut Rect, on: bool) {
     let sent = f64::from(app.status.fixed_speed.unwrap_or(0));
