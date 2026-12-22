@@ -1255,3 +1255,38 @@ nothing from before 2026-12-22, 09:54; the logs of 0.4 have no clocks.
 **Only what the fans cool (1.1.1).** Kuba, on the same day, about both lanes in every channel: "The CPU speed should be only on CPU graph
 and GPU should be only on GPU. You can put both in case". So the lanes follow `heat_sources`, the rule that the history has had all the
 time. A channel with one lane gives the room to the plot of the curve: 311 pixels for the CPU cooler, 324 for the GPU fans.
+
+## 2026-12-22 — the run time (branch `run-time-10x`)
+
+Kuba: "my really cracked engineering friend had a look at what we're doing here and told me there was like a 10x improvement in run time and
+I just can't find it." It is in two places, and neither is the program that runs all day.
+
+Medians of 14 starts of each version in turns, in two series of seven, on Kuba's record of that evening (323,559 ticks in the week) and on
+a PC that other work kept busy. Where the two series differ, both numbers stand here.
+
+| | before | after | |
+| --- | --- | --- | --- |
+| the simulated day at the start of `fan-daemon --sim` | 4,877 and 3,163 ms | 413 and 366 ms | 12 and 9 times |
+| the checkup, after every edit and every quarter of an hour | 725 and 652 ms | 75 and 70 ms | 10 and 9 times |
+| what the worker does when a window opens (not the time until it appears) | 903 and 793 ms | 128 and 126 ms | 7 and 6 times |
+| `fan-ui --sim --picture` | 6.6 and 4.2 s, often an empty window | 1.2 and 1.1 s | 5 and 4 times |
+| the preview, one step of a drag | 28 to 55 ms | 14 to 17 ms | 2 to 3 times |
+| the installed programs, all four together | 2.6 ms of CPU a second | not touched | |
+
+- *The simulated day* opened and closed a file 720 times. That alone was four fifths of it, and it is why `--picture` with its fixed three
+  seconds drew a window without a daemon. The rest was text: about 70 numbers printed on every tick to see whether a setting had changed, two
+  temperatures for a note of the heat guard that was not written, the names of the channels in small letters.
+- *The checkup* read the week five times and worked out for each channel what the fans of all channels had done. It needs 2.5 times less CPU
+  now; the rest of the gain is that channels and versions of a curve run beside each other, on about ten threads here (up to eight for the
+  channels and up to eight more for each channel that starts often). For that tenth of a
+  second it takes more memory: 76 instead of 66 MB of its own at the peak, and 74 instead of 47 MB of it in the RAM.
+- *A running sum for the average failed a reference trace at first.* The sum had been kept in whole steps, with every sample rounded to them.
+  In the trace an average meets `threshold - hysteresis` exactly, and the rounding put it a hair below, so the fan stepped down a tick early.
+  Now the sum is used only for samples that are whole steps by themselves, as those of all sensors of this PC are; there it cannot round. Anything else
+  is added up as before. The traces pass as they are.
+- *Proof.* The old and the new code in one program: 1.2 billion values read from the record and from 900 folders with damaged files, 518,400
+  ticks of the engine with edits in between (with three different sequences of chance), and the findings of the checkup are the same to the
+  bit. In the preview, 8 of 100,000 values differ in their last digit (0.000008° at most), because the replay rounds the temperature that it
+  makes up; all statistics are the same.
+- *Not done.* The chip is asked byte by byte, with about 220 calls into PawnIO on every tick; that is nearly all of the 1.9 ms of the engine.
+  Asking for a whole page at once may halve it. Only the real chip can prove that, and 1 ms a second is nothing that anybody would notice.

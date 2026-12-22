@@ -17,6 +17,7 @@ and the rules for the whole project.
 | `insight` | the checkup: what the record says about the settings, with fixes |
 | `proto`, `client` | what the daemon and its clients say to each other, and a client with the standard library only |
 | `firmware` | what the BIOS had in each fan header, on disk for as long as this program drives them |
+| `threads` | the same work for several things at once: reading, the preview, the checkup. Never the engine |
 | `sim`, `hwmon`, `backend` | the simulated PC, Linux, and the trait that both implement |
 
 ## Engine behaviour contract
@@ -258,6 +259,19 @@ the record how fast the fans cool the part (`docs/lessons/control-group.md`):
   The number of starts is wrong by 10 % on average, and by up to 1.8 times where
   the new first step lies close to the temperature that the part has without fans.
 - The checkup gives advice with numbers only when `measured` is true.
+- **A week is 300,000 to 600,000 ticks, and `ChannelController::step` runs for each of
+  them** at every step of a drag, and ten times more in a checkup. What costs 10 ns
+  there costs a person 5 ms. So no list, no text and no walk over the averaging window
+  in `controller`, `filter` or `curve`.
+- **The average is a running sum only while that is exact** (`filter::Window`): while
+  every sample is a whole number of 2^-30 of a degree, as those of every sensor of this PC
+  are (thousandths of a degree on Linux are not). With any other value it adds everything
+  up, so the mean always has the same bits. Keep it so:
+  a sum that is only nearly right moves a step where the average meets a threshold exactly,
+  and the reference traces have such a place. The replay rounds the temperature that it
+  makes up (`countable`), or it would take the slow way.
+- How long all of it takes on a real record: the two ignored timing tests in
+  `crates/fan-ui/src/work.rs`. They also print what came out, to compare two versions.
 - At 0 % the driver of a graphics card may keep its fans on. The replay takes what
   it did at the nearest recorded stop within a minute. From 62° on the driver is
   taken to keep them on, whatever the record says about cooler hours.

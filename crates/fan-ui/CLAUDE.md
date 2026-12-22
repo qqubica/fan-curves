@@ -95,7 +95,9 @@ fan-ui --sim --picture out.png channel 2 range 21600 tab checkup drag 573,373,61
 ```
 
 draws the real window into a file, without a window, and works while the screen is off. A debug build simulates 20 minutes of past, a
-release build a whole day; without `--sim` it is the picture of the running daemon, and nothing is changed as long as nothing is clicked. The options are at the top of
+release build a whole day; without `--sim` it is the picture of the running daemon, and nothing is changed as long as nothing is clicked. The picture
+is taken as soon as the history, the preview and the checkup are there, about a second after the start; `wait SECONDS` waits for that time
+instead, for more ticks. The options are at the top of
 `win/picture.rs` (also `mouse`, `click`, `double`, `type` with `<` for Backspace, `tabs`, `scale`, `simple`). The tests in `view/mod.rs` use the window like
 a person: they look for a word on the screen and click it. Add to them when you add something that can be clicked.
 

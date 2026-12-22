@@ -81,7 +81,11 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   a service or remote session cannot command the fans).
 - **A simulation leaves nothing behind**: built-in profile, history in a
   temporary folder. It first lives through a simulated day at full speed, so
-  the history and the previews have something to show.
+  the history and the previews have something to show, and nobody is answered
+  before that. The files of that day are written once at its end
+  (`Record::in_one_go`); one by one, its 720 writes took 4 s. A real record is never
+  held back like that: what waits is lost in a crash. The ignored test
+  `timing_of_a_simulated_day` in `run.rs` has a clock on it.
 - `import.rs` turns the CSV logs of version 0.4 into history on the first start
   and leaves the files alone.
 - **CPU clock** (`cpuclock.rs`): `Processor Frequency × % Processor
