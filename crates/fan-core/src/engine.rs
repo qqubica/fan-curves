@@ -77,7 +77,6 @@ pub struct ChannelStatus {
     pub effective_temp: f64,
     #[serde(deserialize_with = "nan_if_null")]
     pub output_percent: f64,
-    pub rpm: Option<f64>,
     pub applied: bool,
     #[serde(deserialize_with = "nan_if_null")]
     pub target_percent: f64,
@@ -88,9 +87,9 @@ pub struct ChannelStatus {
     /// StepDownHold: time to the step.
     #[serde(deserialize_with = "nan_if_null")]
     pub reason_seconds: f64,
-    /// Every assigned header's rpm, in `control_ids` order — `rpm` is just the
-    /// first. A channel driving several headers can have one fan stalled while
-    /// the rest spin, and only a per-header reading makes that visible.
+    /// Every assigned header's rpm, in `control_ids` order. A channel driving
+    /// several headers can have one fan stalled while the rest spin, and only
+    /// a per-header reading makes that visible.
     pub rpms: Vec<Option<f64>>,
     /// Which of these fans are judged not to turn although they are driven
     /// (see [`FanHealth`]); same order as `rpms`.
@@ -763,9 +762,10 @@ impl<B: HardwareBackend> FanEngine<B> {
                     if !self.health.contains_key(id) {
                         self.health.insert(id.clone(), FanHealth::default());
                     }
+                    let countable = self.hw.controls().iter().find(|c| c.id == *id).and_then(|c| c.tach_floor_rpm);
                     let Some(h) = self.health.get_mut(id) else { return false };
                     let was = h.stuck();
-                    let is = h.step(now, duty, *rpm);
+                    let is = h.step(now, duty, *rpm, countable);
                     if is && !was {
                         self.notes.push((
                             Kind::Fault,
@@ -793,7 +793,6 @@ impl<B: HardwareBackend> FanEngine<B> {
                 raw_temp: plan.temp,
                 effective_temp: d.average,
                 output_percent: d.output,
-                rpm: rpms.first().copied().flatten(),
                 applied,
                 target_percent: d.target,
                 reason: d.reason,

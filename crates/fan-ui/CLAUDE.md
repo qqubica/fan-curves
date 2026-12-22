@@ -1,106 +1,101 @@
-# fan-ui — the on-demand egui UI
+# fan-ui — the window
 
-- A separate process that exits fully on close. ~115 MB working set while
-  open (egui + GPU context), which is why it is on-demand.
-- **Repaint only when the 1 Hz poll delivers** (`request_repaint()` once per
-  engine tick) or on input. No perpetual animation. The first `status` is
-  fetched immediately on (re)connect, and status + inventory are painted
-  before a large history backfill.
-- **One window**: the first instance holds the `<socket>.ui` lock; a later
-  launch tells it to unminimize + focus and exits.
-- **History mirror**: on every (re)connect the UI wipes its local store and
-  backfills from the daemon, then follows one sample per poll. CLEAR sends
-  `clear_history` (a mirror-only clear would refill on the next launch).
-- **Design language, "precision instrument"**: layered near-black surfaces
-  (canvas `#0a0a0d`, cards `#111116`), monochrome white at graded opacities,
-  and ONE accent — warm amber `#FF9E5E` — reserved strictly for live thermal
-  state (operating dot, raw-temp dashed line, status-chip dot, live history
-  dots). The edge glow on cards is white, never amber.
-- **Layout `252 | * | 300`**: sidebar (hero label, hero numeral of the
-  selected channel's rolling average, status chip, PROFILE, preset cards,
-  Pause, Developer Mode, the fixed-speed slider and the stop-the-fans button
-  (developer mode only), "Start with Windows", footer);
-  middle = ONE card holding the segmented channel header, detail line, curve,
-  hint and history strip; developer panel on the RIGHT as ONE card. No
-  per-group boxes, no in-app title row (the OS caption carries icon and
-  name).
-- **Exactly one window size per mode** (`SIMPLE_SIZE` 1010×660, `DEV_SIZE`
-  1336×830), switched by the Developer Mode button; no drag-resize, no
-  maximize. Developer mode is the launch default.
-- **Developer panel**: every toggleable feature is a titled group whose
-  master checkbox IS the header; explanations live in tooltips; a group whose
-  switch is off dims to 45 % but stays editable. Groups: CHANNEL RESPONSE (no
-  switch), SAFETY FLOOR, STOPPED-FAN KICK, STOP INSTEAD OF SLOW, TRIAL STOPS,
-  INSTANT APPLY, SOURCES (live temp/rpm per row, header exclusivity), REVIEW
-  LOGGING, BACKEND. The averaging slider is a notch index (5 s steps to
-  2 min, 30 s steps to 5 min). CHANNEL RESPONSE holds averaging, hysteresis,
-  hold, "Step down after" (`StepDownSteps`, 1–5 steps) and the two ramps.
-- **A channel keeps at least one temperature sensor.** The UI refuses to
-  untick the last sensor that the backend lists (a stale id does not count)
-  and shows why in a hint pill at the bottom of the window for 7 s: an
-  overlay, not a layout row, cleared by one scheduled repaint. Without a
-  sensor the channel releases its fans to automatic control. The daemon still
-  accepts an empty list (an old profile can have one) and auto-assign fills
-  it at the next start.
-- **The selection never follows an empty channel list** (`Snapshot::from`
-  keeps the index; every use goes through `.get`). A `status` reply that
-  does not parse gives no channels; resetting the selection to 0 then sent a
-  GPU-channel sensor click to the CPU cooler (2026-11-25). The status
-  `f64` fields read `null` back as NaN for the same reason
-  (`docs/lessons/json-nan-is-null.md`).
-- **Curve editing**: drag, double-click adds, right-click removes; whole °C
-  and whole %, bands ≥ 1 °C, 2–12 points; commits on RELEASE so one drag is
-  one undo entry. The hover crosshair follows the pointer freely on both axes
-  with full-plot white guides and no dot (`docs/lessons/free-curve-hover.md`).
-- **Undo/redo** (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z) covers curve edits AND
-  preset switches. A preset entry holds whole-profile `TuningSnapshot`s;
-  `adopt_tuning` is built on the same snapshot so what a preset overwrites
-  and what undo restores cannot drift. Snapshots compare by value, so
-  re-clicking the current preset pushes nothing.
-- **Detail line** (top right of the channel card): every assigned header's
-  rpm in `ControlIds` order, never only the first one and never a max or
-  mean. While the daemon applies a speed above 0 %, a 0 reading shows as
-  `<300` (the tach floor). The label truncates to the space beside the
-  channel tabs; hover shows the whole line.
-- **Why-chip**: explains, in the chart corner, why the commanded % differs
-  from the curve's level (ramp, step-down hold with countdown, hysteresis,
-  step-down depth, zero snap, safety floor, idle kick, stop probe, fixed speed, fans stopped).
-- **Fixed-speed slider** ("Run all fans at N% speed"): the left end is off.
-  It sends an explicit `set_fixed_speed` on RELEASE, never per drag frame
-  (each command holds the engine lock through the EC writes). Until the
-  daemon answers, it shows the value sent, so a status poll cannot pull it
-  back. **Stop button**: shows each click immediately from the parity of
-  unacknowledged toggles, then reconciles with the daemon's reply; the daemon
-  toggle stays atomic. Never run a status/inventory poll between queued
-  override commands.
-- **History strip**: 10-minute window of average (bright), raw (faint
-  dashed) and commanded % (dim + under-fill), plus the clock of what the
-  channel cools on a fixed 0–6 GHz scale (labelled inside the left edge at
-  3 and 6 GHz): CPU clock dashed, GPU clock dotted, thin white (no amber; a
-  clock is not thermal state). `ChannelConfig::heat_sources`
-  decides which: a channel with only GPU fans (or "GPU" in its name) shows
-  the GPU, one with "CPU" in its name the CPU, every other channel (the case
-  fans) both. Kuba's request of 2026-12-16 was "add CPU speed, GPU speed and
-  for case fans add both"; the first build drew the load in %, and Kuba then
-  asked for the speed in GHz instead. The legend draws a short
-  sample of each clock line (the font has no dashed-line glyph); wheel ≈ 1 min/notch (Shift
-  10×), drag pans, double-click or LIVE returns to now. The viewport anchors
-  on ABSOLUTE sample indices so incoming ticks never move a scrolled window.
-  The under-fill is a hand-built triangle-strip mesh (the staircase outline
-  is concave; `convex_polygon` fills it with criss-crossing triangles), and
-  every trace that can contain NaN must break into runs — one NaN vertex
-  smears the whole strip.
-- **egui gotchas that cost time**:
-  - `Color32` is PREMULTIPLIED: white-at-alpha needs equal components
-    (`from_rgba_premultiplied(a,a,a,a)`); components above alpha render as
-    solid white.
-  - A `Frame` in a horizontal row does not constrain its width, and a
-    right-to-left layout inside it claims the whole row. Allocate the exact
-    region with `allocate_ui_with_layout` first, then draw the card inside.
-  - A `Frame` GROWS to its child; `set_width` is a floor, not a cap, and a
-    vertical `ScrollArea` does not clip the cross axis. Inner content must
-    size from `available_width()`, never a constant.
-  - A child `Ui` in a horizontal parent inherits horizontal flow, and
-    `with_layout(right_to_left)` inside a vertical `Ui` claims all remaining
-    height — put value labels in a `horizontal` row.
-  - The default font has no U+2713; the preset tick is two line segments.
+A separate process that opens on demand and ends when it is closed; fan control goes on without it. About 50 MB while open, and
+nothing at all happens in it between two ticks.
+
+```text
+link.rs  ──news──►  app.rs  ──►  view/*  ──►  ui.rs  ──►  paint.rs (trait)  ◄── win/canvas.rs
+work.rs  ──news──►   state       what it      widgets       shapes, texts         Direct2D
+         ◄──jobs───              looks like
+```
+
+| Module | What it is |
+| --- | --- |
+| `app` | the state and what the buttons do. Requests go into `outbox`, work for the other thread into `jobs` |
+| `link` | two connections: one waits for the next tick, the other carries commands |
+| `work`, `history` | reading the recorded files, previews, the checkup; one pixel column of history at a time |
+| `view` | `sidebar`, `channel` (fans, numbers), `curve`, `past` (history), `panel` (four tabs), `parts` |
+| `ui` | immediate-mode widgets, focus, tips, motion. `ui::testing` has a painter for tests |
+| `win` | `window` (messages, frame), `canvas` (Direct2D), `picture` (PNG without a window), `sim` |
+
+**Only `win` knows Windows.** The rest is tested without a window. The window exists on Windows only; on Linux the daemon has its
+command line.
+
+## Rules
+
+- **A picture is drawn when the daemon ticks (1 Hz), when a hand does something, and while something moves after that.** A view asks
+  for more with `ui.soon()` or `ui.again_in(seconds)`. No perpetual animation: a fan symbol has a new angle at each tick, and that
+  is all.
+- **Direct2D draws in software into a bitmap.** No GPU context: the graphics driver of this PC is what crashes, and the window that
+  shows the fans must not need it. A picture takes 5 to 15 ms.
+- **Views never talk to the daemon.** They call a method of `App`; that changes the state at once and puts a request into the
+  outbox.
+- **What was clicked stays clicked until the daemon has answered.** Its reports can be older than the click: `unanswered` (all-fans
+  commands) and `unconfirmed` (profile edits) hold them back. A refused edit is taken back.
+- **A drag edits a draft; only letting go sends it.** One drag is one request and one step of undo. The slider for all fans works
+  the same way.
+- **The selected channel never follows an empty reply** (`docs/lessons/json-nan-is-null.md`).
+- **A channel keeps at least one sensor that exists.** Without one it gives its fans away.
+- One window per socket: a second start brings the first one to the front and ends. `--sim` starts a simulated daemon of its own
+  on a socket of its own.
+- Undo covers every edit of the profile: curves, sliders, switches, assignments, names, presets, and the fixes of the checkup. A
+  change by another client empties it.
+
+## Design
+
+- **The look is an instrument in the dark**: canvas `#0a0a0d`, cards `#111116`, white in graded opacity, and one accent, amber
+  `#ff9e5e`, for live heat only (the operating point, the temperature of the moment, a die above 80°). Never amber for a button, a
+  warning or a setting. All tokens are in `theme.rs`; no view has a color or a size of text of its own.
+- Two faces: Bahnschrift (`Face::Dial`) for numbers and names, Segoe UI Variable for sentences. No capitals for labels, no title
+  above a title.
+- **The curve is drawn over what happened**: the gray bars are where the average was in the last week, the steps above its peak are
+  dim ("not reached in 6 days, highest 54°"), the dotted line is a setting that the fans do not follow (zero snap, floor, a card's
+  minimum).
+- **One scale per picture.** Temperature, speed and clocks are three lanes over one time axis, never three scales in one plot. Lines
+  differ by width and dash, not by color.
+- **Dragging shows the consequences**: the old curve as a ghost, the four numbers as "before → after", and the changed run over the
+  recorded one in the history. It stays for 45 s after the hand has let go.
+- Sentences explain, in tooltips; the panel itself has names and numbers only. A group that is off is dim and can still be set.
+- Text says what is, in the words of the person: "a fan stands still", "the curves drive the fans". `journal::why` has the reasons.
+- **One size per mode** (`view::size`: 1336 × 868, simple 1024 × 724), no resizing. Developer mode is the default, and the window
+  remembers its mode and place in `window.json`.
+
+## The parts
+
+- **Curve**: drag (starts after 3 px, moves from where the point was), double-click adds, right-click removes; arrows and Delete on a
+  focused point (Shift = 5). Whole degrees and percent, points at least 1° apart, 2 to 12 of them. The crosshair follows the pointer
+  on both axes (`docs/lessons/free-curve-hover.md`).
+- **The four numbers** under it come from `whatif::replay` on the last seven days, in the worker. A new question replaces a waiting
+  one, so a drag never queues up work.
+- **History**: 10 minutes to 30 days. The last 26 hours are in memory tick by tick; the month in cells of one minute, read when it is
+  first needed. Wheel moves by a tenth, with Shift by a whole view, with Ctrl it zooms around the pointer; drag moves; double-click or
+  "Back to now" returns. The pointer shows the values and what the journal says about that moment. Holes are holes: a gap longer than
+  ten seconds is never drawn as a line or as a stop.
+- **Reaction** (tab): the knobs of the channel, then the groups with a switch. The ranges are in `panel.rs`; a test holds them
+  against `Profile::sanitize`.
+- **Fans** (tab): sensors and fans with live values, who drives what, names (double-click), and "identify": five seconds at full
+  speed. The second line under a sensor is what other tools call it.
+- **Journal** (tab) and "Lately" in the sidebar: a click goes to that moment.
+- **Checkup** (tab): `fan_core::insight`, every quarter of an hour and after each edit. A fix is an ordinary edit.
+
+## Looking at a change
+
+```
+fan-ui --sim --picture out.png channel 2 range 21600 tab checkup drag 573,371,615,371
+```
+
+draws the real window into a file, without a window, and works while the screen is off. The options are at the top of
+`win/picture.rs` (also `mouse`, `click`, `double`, `type`, `tabs`, `scale`, `simple`). The tests in `view/mod.rs` use the window like
+a person: they look for a word on the screen and click it. Add to them when you add something that can be clicked.
+
+## Traps
+
+- A frameless window: `WM_NCCALCSIZE` comes for the first time inside `CreateWindowExW`, before any state exists. Answer it without
+  state, and ask for the frame once more afterwards (`SWP_FRAMECHANGED`).
+- Nothing may call into Windows while the window's state is borrowed, if that call can send a message back (`SetWindowPos`,
+  `DestroyWindow`). `After` carries such things out of `step`.
+- While the window is moved, Windows runs a loop of its own and the timer of ours stands still; `WM_NEWS` draws then.
+- `WM_MOUSELEAVE` arrives in the middle of a drag. What is held follows the hand outside too.
+- A NaN must never reach a line or a shape: Direct2D draws nothing at all then. The test painter fails on one.
+- Colors are straight alpha here; only `canvas.rs` knows about premultiplied pixels.
+- There is no support for screen readers (UI Automation). The keyboard reaches everything.

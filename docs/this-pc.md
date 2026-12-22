@@ -1,16 +1,25 @@
 # Kuba's PC: headers, BIOS, open faults
 
 Hardware facts and observations of the PC that this program was built for. The rules that follow from them are in the root
-`CLAUDE.md`, section "This machine".
+`CLAUDE.md`, section "This machine". The numbers of December 2026 come from the recorded week of 2026-12-14 to 2026-12-22.
 
-- CPU cooler channel: headers `control/0` and `control/1` — the second
-  NH-D15 fan sits on the board's "Pump Fan" header, a manual assignment.
-  Its sensor is the board's CPU temperature (`/lpc/nct6686d/0/temperature/0`,
-  the same as the case fans; found in the profile on 2026-12-16), not the
-  hotter Tctl, so a 0 % command with Tctl in the 60s is consistent with the
-  profile (`docs/lessons/cpu-temperature-selection.md`; that lesson was
-  written when the channel read the CCD temperatures). Preserve the user's
-  curves and assignments in every deployment.
+- CPU cooler channel: headers `control/0` and `control/1` — the second NH-D15 fan sits on the board's "Pump Fan" header, a manual
+  assignment. Preserve the user's curves and assignments in every deployment.
+- **The sensor of the CPU cooler and the case fans does not see the CPU.** Both follow `/lpc/nct6686d/0/temperature/0`, which other
+  tools call "CPU". It read 37 to 56° in the whole week, 49° while the CPU's own Tctl was at 96°. It behaves like a thermistor on the
+  board. So the average of the CPU cooler never went above 54°, and the steps of its curve at 70, 85, 88 and 92° have never come: under
+  full load the cooler runs at 40 %. The choice is Kuba's (found in the profile on 2026-12-16); the checkup of the window says it and
+  offers to add the CPU itself.
+- The slot that other tools call "PCH" (`temperature/3`) equals Tctl: it is the CPU, read by the board. The names come from another
+  maker's board. The chip has a table of what each slot measures, and the daemon reads it since version 1.0.
+- **System Fan #1 (`control/2`) is well.** At 20 % it turns at 285 to 306 rpm, and the board reads 0 below 293. It read 0 for 16.8 hours
+  of the week and was turning all the time (`docs/lessons/zero-rpm-is-not-a-standstill.md`). Its siblings do 344, 322 and 327. This
+  answers the observation of 2026-11-19 to 2026-11-24.
+- **The fans of the RTX 5080** turn at 1,400 rpm or not at all; 30 % is their minimum. At 10 %, 12 of 415 starts from a standstill
+  failed (2026-12-19 and 20), and the fans stood for 15.9 hours at 35 to 61° until the curve asked for 21 %. At 0 % the driver decides,
+  and it kept them turning for 58 % of that time, at 29° as well. They started 109 times a day.
+- The old daemon ticked every 1.6 s instead of every second (100 ms of waiting for each header), and under load there were gaps of 9 to
+  10 s without a tick.
 - **BIOS: every fan header explicitly on PWM, never Auto** (the water-pump
   header has its own menu entry). Auto re-probes at boot and can pick DC,
   where low duties sit below stall voltage. If a low-duty fault reappears,
@@ -20,14 +29,6 @@ Hardware facts and observations of the PC that this program was built for. The r
   daemon's writes at low board temperatures, stalling or latching chassis
   headers at 0 rpm. BIOS chassis settings must have no fan-stop / 0 % /
   "silent" region. Full journal in `docs/history.md`.
-- **Observed 2026-11-19 to 2026-11-24, not yet explained**: `System Fan #1`
-  (`control/2`) often reads 0 rpm at 20 % after the case channel starts
-  from 0 %, while the other three case fans read about 330 rpm. It usually
-  recovers when the duty rises to 32–40 %. When it does spin at 20 % it reads
-  about 335 rpm, but on 2026-11-19 it also flickered between 0 and about
-  295 rpm. So the logs cannot separate a fan that did not start, a fan just
-  under the tach floor, and the EC issue above. Look at that fan the next
-  time its reading is 0. Do not add a start boost before that is known.
 - LibreHardwareMonitor-style `System Fan #N` names do not map onto ASRock's
   CHA_FAN labels, and the per-header rpm column order follows `ControlIds`.
 - **The GPU's LED has no software switch** (checked 2026-11-15; the card is an

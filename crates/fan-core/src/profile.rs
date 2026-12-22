@@ -463,6 +463,14 @@ impl Profile {
     /// What changed between two versions of a profile, as short phrases for
     /// the journal ("CPU cooler: averaging 80 s → 70 s").
     pub fn changes_from(&self, old: &Profile) -> Vec<String> {
+        self.changes_in_words(old, &|id| id.to_string())
+    }
+
+    /// The same, with the names that people know sensors and fans by.
+    pub fn changes_in_words(&self, old: &Profile, name: &dyn Fn(&str) -> String) -> Vec<String> {
+        let list = |ids: &[String]| {
+            if ids.is_empty() { "none".into() } else { ids.iter().map(|i| name(i)).collect::<Vec<_>>().join(", ") }
+        };
         fn n(v: f64) -> String {
             if (v - v.round()).abs() < 0.05 { format!("{v:.0}") } else { format!("{v:.1}") }
         }
@@ -520,10 +528,10 @@ impl Profile {
                 out.push(format!("{}: curve {}", b.name, curve(&b.points)));
             }
             if a.sensor_ids != b.sensor_ids {
-                out.push(format!("{}: sensors {}", b.name, b.sensor_ids.join(", ")));
+                out.push(format!("{}: follows {}", b.name, list(&b.sensor_ids)));
             }
             if a.control_ids != b.control_ids {
-                out.push(format!("{}: fans {}", b.name, b.control_ids.join(", ")));
+                out.push(format!("{}: drives {}", b.name, list(&b.control_ids)));
             }
             if a.enabled != b.enabled {
                 out.push(format!("{}: {}", b.name, if b.enabled { "enabled" } else { "disabled" }));

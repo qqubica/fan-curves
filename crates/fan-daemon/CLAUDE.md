@@ -40,6 +40,9 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
 
 - `fan-daemon --help` lists the commands. `--journal [HOURS]` prints what happened, `--export [HOURS]` the
   history as CSV. The self-tests refuse to run beside a daemon.
+- **`--check`** (`check.rs`) asks a running daemon whether it really drives the fans and believes the chip, not
+  the daemon: every command is compared with what was read back. The installer keeps an update only when it
+  passes. A fan that stands still does not fail it; that is a matter of the fan.
 - Without `--sim` a daemon that finds no hardware ends; it never falls back to
   a simulation. It needs the motherboard; the GPU may come later or not at all.
 - **IPC**: local socket `fan-curves-daemon.sock` (named pipe on Windows), one
@@ -64,8 +67,7 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   temporary folder. It first lives through a simulated day at full speed, so
   the history and the previews have something to show.
 - `import.rs` turns the CSV logs of version 0.4 into history on the first start
-  and leaves the files alone. `legacy.rs` answers the old window's `history`
-  command and goes away together with that window.
+  and leaves the files alone.
 - **CPU clock** (`cpuclock.rs`): PDH `Processor Frequency × % Processor
   Performance` of `Processor Information(_Total)`, the numbers of Task Manager's
   "Speed". The counters are added by their English names
@@ -105,7 +107,7 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   the mode-bit step is a no-op and the restore leaves it. All eight headers are
   exposed; a FANOUT_CFG capability probe hid two real ones.
 - **The chip's own table names the temperature slots.** The names of other tools
-  come from another maker's board: here "CPU" is a thermistor on the board, and
+  come from another maker's board: here "CPU" is a cool sensor on the board, and
   "PCH" is the CPU (`docs/this-pc.md`).
 - **CPU temps over SMN**: Tctl `0x59800` (>>21 ×0.125, −49 on range/tj bits),
   CCDs `0x59B08+4n` (&0xFFF ×0.125 −305).
@@ -114,7 +116,7 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   unlocked), except handback, which waits 1 s and stays owed until it lands.
 - **Tach floor**: the NCT6686D counts one turn in at most 2048 × 100 µs, so it
   reads 0 rpm below 293. A zero proves a stopped fan only when the expected
-  speed is well above that.
+  speed is well above that (`docs/lessons/zero-rpm-is-not-a-standstill.md`).
 - **The protocol is tested against a fake chip** (`nct6686.rs`, `FakeEc`): failing
   port accesses, a chip that takes one header per phase, a crash in between.
   Extend that before you change a sequence.
@@ -129,7 +131,9 @@ fan-daemon             guardian.rs   starts the engine, listens to its heartbeat
   **A 0 % GPU target means driver automatic control** and is shown as such:
   this card accepts manual 0 % but keeps spinning at ~1,400 rpm, so the
   driver's own policy owns zero-rpm idle. It is not in a hurry: this card's fans
-  can keep turning at 29 °C. Positive targets go out unchanged. The policy
+  can keep turning at 29 °C. **A positive target is sent as at least the card's own
+  minimum** (30 % here): below it the fans turn no slower, and some starts fail (12 of
+  415 from a standstill in the recorded week, with the fans standing for hours). The policy
   (`nvmlDeviceGetFanControlPolicy_v2`) is read back every tick, because a driver
   reset takes the fans without a word.
   `fan-daemon --selftest-gpu 0 50` is the bounded write test.

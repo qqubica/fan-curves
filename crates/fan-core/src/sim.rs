@@ -76,7 +76,8 @@ impl SimulatedBackend {
         let fans = vec![
             fan("sim/fan/cpu", "CPU Fan", Place::Cpu, 1568.0, 5.0),
             fan("sim/fan/cpu2", "CPU Fan 2", Place::Cpu, 1536.0, 5.0),
-            fan("sim/fan/case", "System Fan 1", Place::Case, 1395.0, 30.0),
+            // A fast one that needs a push, as some do (Arctic P14 Pro).
+            fan("sim/fan/case", "System Fan 1", Place::Case, 2500.0, 27.0),
             fan("sim/fan/case2", "System Fan 2", Place::Case, 1511.0, 5.0),
             fan("sim/fan/case3", "System Fan 3", Place::Case, 1413.0, 5.0),
             fan("sim/fan/case4", "System Fan 4", Place::Case, 1420.0, 5.0),

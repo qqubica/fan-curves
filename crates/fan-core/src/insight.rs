@@ -1,0 +1,613 @@
+//! The checkup: what the recorded days say about the settings, in words, with
+//! a change that helps where there is one.
+//!
+//! Every finding names its evidence. A guess that the record does not support
+//! is not a finding.
+
+use crate::backend::SensorRole;
+use crate::curve::FanCurve;
+use crate::journal::minutes;
+use crate::engine::DieTemps;
+use crate::health::is_clear;
+use crate::profile::{ChannelConfig, Profile};
+use crate::proto::{ControlInfo, SensorInfo};
+use crate::store::{col, Series};
+use crate::whatif::{self, Cooling, Recorded, Stats};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Weight {
+    /// Something does not work as intended.
+    Problem,
+    /// It works, and could work better.
+    Advice,
+    /// Good to know.
+    Note,
+}
+
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub weight: Weight,
+    pub channel: Option<usize>,
+    pub title: String,
+    pub text: String,
+    pub fix: Option<Fix>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Fix {
+    /// What a button says.
+    pub label: String,
+    /// The whole profile with the change in it.
+    pub profile: Profile,
+    /// The recorded days as they were settled, and with the change.
+    pub effect: Option<(Stats, Stats)>,
+}
+
+pub struct Facts<'a> {
+    pub profile: &'a Profile,
+    pub sensors: &'a [SensorInfo],
+    pub controls: &'a [ControlInfo],
+    /// The dies now.
+    pub dies: DieTemps,
+}
+
+/// A part above this is hot, whatever it is.
+const HOT_C: f32 = 85.0;
+/// A sensor this far below the die does not follow it.
+const BLIND_C: f32 = 20.0;
+
+/// `load` reads the named columns of the recorded days.
+pub fn checkup(facts: &Facts, load: &dyn Fn(&[String]) -> Series) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (i, ch) in facts.profile.channels.iter().enumerate() {
+        if ch.control_ids.is_empty() || !ch.enabled {
+            continue;
+        }
+        let c = Channel::load(facts, i, ch, load);
+        let blind = c.blind();
+        // Steps that never came are the same finding once more then.
+        let far = if blind.is_none() { c.steps_out_of_reach() } else { None };
+        out.extend(blind);
+        out.extend(c.starts_too_often());
+        out.extend(c.fails_to_start());
+        out.extend(far);
+        out.extend(c.steps_below_minimum());
+        out.extend(c.driver_keeps_on());
+    }
+    out.extend(hot_without_guard(facts, load));
+    out.extend(nobody_drives(facts));
+    out.sort_by_key(|f| f.weight);
+    out
+}
+
+fn name<'a>(facts: &'a Facts, id: &'a str) -> &'a str {
+    let given = facts.profile.names.get(id).map(String::as_str);
+    let sensor = || facts.sensors.iter().find(|s| s.id == id).map(|s| s.name.as_str());
+    let control = || facts.controls.iter().find(|c| c.id == id).map(|c| c.name.as_str());
+    given.or_else(sensor).or_else(control).unwrap_or(id)
+}
+
+fn die(facts: &Facts, role: SensorRole) -> Option<String> {
+    facts.sensors.iter().find(|s| s.role == role).map(|s| s.id.clone())
+}
+
+struct Channel<'a> {
+    facts: &'a Facts<'a>,
+    index: usize,
+    ch: &'a ChannelConfig,
+    record: Series,
+    /// Hours that the record covers.
+    hours: f64,
+    min_percent: f64,
+}
+
+impl<'a> Channel<'a> {
+    fn load(facts: &'a Facts, index: usize, ch: &'a ChannelConfig, load: &dyn Fn(&[String]) -> Series) -> Self {
+        let mut names = vec![col::channel(index, "raw"), col::channel(index, "avg"), col::channel(index, "out")];
+        names.extend(ch.control_ids.iter().map(|id| col::rpm(id)));
+        names.extend(die(facts, SensorRole::CpuDie).map(|id| col::temp(&id)));
+        let record = load(&names);
+        let hours = record.t.windows(2).map(|w| w[1] - w[0]).filter(|d| (0.0..60.0).contains(d)).sum::<f64>() / 3600.0;
+        let min_percent = facts
+            .controls
+            .iter()
+            .filter(|c| ch.control_ids.contains(&c.id))
+            .filter_map(|c| c.min_percent)
+            .fold(0.0, f64::max);
+        Self { facts, index, ch, record, hours, min_percent }
+    }
+
+    fn column(&self, what: &str) -> Option<&[f32]> {
+        self.record.column(&col::channel(self.index, what))
+    }
+
+    fn found(&self, weight: Weight, title: String, text: String, fix: Option<Fix>) -> Finding {
+        Finding { weight, channel: Some(self.index), title, text, fix }
+    }
+
+    fn with(&self, change: impl FnOnce(&mut Profile, usize)) -> Profile {
+        let mut p = self.facts.profile.clone();
+        change(&mut p, self.index);
+        p
+    }
+
+    /// The CPU's cooler follows something that is not the CPU.
+    fn blind(&self) -> Option<Finding> {
+        let cools = self.ch.heat_sources();
+        if !cools.cpu || cools.gpu {
+            return None;
+        }
+        let cpu = die(self.facts, SensorRole::CpuDie)?;
+        if self.ch.sensor_ids.contains(&cpu) || self.ch.sensor_ids.is_empty() {
+            return None;
+        }
+        let mut hot_seconds = 0.0;
+        let mut worst: Option<(f32, f32)> = None;
+        if let (Some(die), Some(raw)) = (self.record.column(&col::temp(&cpu)), self.column("raw")) {
+            for (i, w) in self.record.t.windows(2).enumerate() {
+                if die[i] >= HOT_C && die[i] - raw[i] >= BLIND_C {
+                    hot_seconds += (w[1] - w[0]).min(5.0);
+                    if worst.is_none_or(|(d, _)| die[i] > d) {
+                        worst = Some((die[i], raw[i]));
+                    }
+                }
+            }
+        }
+        let evidence = match worst {
+            Some((die, raw)) if hot_seconds >= 120.0 => format!(
+                "The CPU was at {die:.0}° while this channel saw {raw:.0}°, and it was hot like that for {} in all.",
+                minutes(hot_seconds)
+            ),
+            // A fresh install has no record of the die yet, but it has now.
+            _ => {
+                let now = |id: &String| self.facts.sensors.iter().find(|s| s.id == *id)?.value;
+                let raw = self.ch.sensor_ids.iter().filter_map(now).fold(f64::NAN, f64::max);
+                let die = self.facts.dies.cpu?;
+                let (hot, blind) = (f64::from(HOT_C), f64::from(BLIND_C));
+                if raw.is_nan() || die < hot - 5.0 || die - raw < blind {
+                    return None;
+                }
+                format!("The CPU is at {die:.0}° now, and this channel sees {raw:.0}°.")
+            }
+        };
+        let sensor = name(self.facts, &self.ch.sensor_ids[0]);
+        let fixed = self.with(|p, i| p.channels[i].sensor_ids.push(cpu.clone()));
+        Some(self.found(
+            Weight::Problem,
+            format!("{} does not see the CPU", self.ch.name),
+            format!(
+                "{evidence} The channel follows another sensor, {sensor}. That one stays cool, so the upper steps of the \
+                 curve never come."
+            ),
+            Some(Fix { label: "Follow the CPU itself, too".into(), profile: fixed, effect: None }),
+        ))
+    }
+
+    fn recorded(&self) -> Option<Recorded> {
+        let (raw, out) = (self.column("raw")?, self.column("out")?);
+        // The fastest fan stands for all of them.
+        let mut rpm = vec![f32::NAN; raw.len()];
+        for id in &self.ch.control_ids {
+            for (all, one) in rpm.iter_mut().zip(self.record.column(&col::rpm(id))?) {
+                *all = all.max(*one);
+            }
+        }
+        Some(Recorded::new(self.record.t.clone(), raw.to_vec(), out, &rpm, self.min_percent))
+    }
+
+    fn starts_too_often(&self) -> Option<Finding> {
+        if self.hours < 12.0 {
+            return None;
+        }
+        let rec = self.recorded()?;
+        let c = whatif::calmer(&rec, &Cooling::fit(&rec), self.ch, self.facts.profile)?;
+        let fixed = self.with(|p, i| {
+            p.calm_stops_enabled = true;
+            p.channels[i].points.clone_from(&c.points);
+        });
+        let step = if c.to_c > c.from_c { format!(", first step from {:.0}° to {:.0}°", c.from_c, c.to_c) } else { String::new() };
+        let what = if c.calm_stops { format!("Turn calm stops on{step}") } else { format!("Move the first step to {:.0}°", c.to_c) };
+        Some(self.found(
+            Weight::Advice,
+            format!("{} start {:.0} times a day", self.ch.name, c.now.starts_per_day()),
+            format!(
+                "They cool the part below the first step, stop, and it warms up again. With this change they would have \
+                 started {:.0} times a day, with {}.",
+                c.then.starts_per_day(),
+                if (c.then.peak_c - c.now.peak_c).abs() < 1.0 {
+                    format!("the same peak of {:.0}°", c.then.peak_c)
+                } else {
+                    format!("a peak of {:.0}° instead of {:.0}°", c.then.peak_c, c.now.peak_c)
+                }
+            ),
+            Some(Fix { label: what, profile: fixed, effect: Some((c.now, c.then)) }),
+        ))
+    }
+
+    /// A fan that stands still although its duty is one at which it often
+    /// turns.
+    fn fails_to_start(&self) -> Option<Finding> {
+        let out = self.column("out")?;
+        let mut worst: Option<(&str, Starts)> = None;
+        for id in &self.ch.control_ids {
+            let Some(rpm) = self.record.column(&col::rpm(id)) else { continue };
+            let countable = self.facts.controls.iter().find(|c| c.id == *id).and_then(|c| c.tach_floor_rpm);
+            let s = Starts::count(&self.record.t, out, rpm, countable);
+            let often = s.fails * 20 >= s.tries || s.still_seconds >= 1800.0;
+            // Version 0.4 sent a GPU less than its minimum. That is over.
+            if s.duty < self.min_percent as f32 {
+                continue;
+            }
+            if s.fails >= 3 && often && worst.as_ref().is_none_or(|(_, w)| s.fails > w.fails) {
+                worst = Some((id, s));
+            }
+        }
+        let (id, s) = worst?;
+        let on = self.facts.profile.start_help_enabled;
+        let fixed = self.with(|p, _| p.start_help_enabled = true);
+        Some(self.found(
+            Weight::Problem,
+            if s.fails == s.tries {
+                format!("{} does not start at {:.0}%", name(self.facts, id), s.duty)
+            } else {
+                format!("{} does not always start", name(self.facts, id))
+            },
+            format!(
+                "It stood still after {} of {} starts at {:.0}%, {} in all, although it goes on turning at that speed once it runs. \
+                 A short push gets it going{}.",
+                s.fails,
+                s.tries,
+                s.duty,
+                minutes(s.still_seconds),
+                if on { "; start help is on since" } else { "" }
+            ),
+            (!on).then(|| Fix { label: "Turn start help on".into(), profile: fixed, effect: None }),
+        ))
+    }
+
+    fn steps_out_of_reach(&self) -> Option<Finding> {
+        if self.hours < 24.0 {
+            return None;
+        }
+        let peak = self.column("avg")?.iter().copied().filter(|v| !v.is_nan()).fold(f32::MIN, f32::max);
+        let curve = FanCurve::new(&self.ch.points);
+        let far = curve.points().iter().filter(|p| p.temp_c as f32 > peak + 5.0).count();
+        if far == 0 || curve.points().len() < 3 {
+            return None;
+        }
+        Some(self.found(
+            Weight::Note,
+            format!("{far} of {} steps never came", curve.points().len()),
+            format!(
+                "The average of {} reached {peak:.0}° at most in the last {}. Steps far above that are a reserve, or a sign that \
+                 the channel follows the wrong sensor.",
+                self.ch.name,
+                days(self.hours)
+            ),
+            None,
+        ))
+    }
+
+    fn steps_below_minimum(&self) -> Option<Finding> {
+        let low = self.ch.points.iter().filter(|p| p.percent > 0.01 && p.percent < self.min_percent - 0.5).count();
+        (low > 0).then(|| {
+            self.found(
+                Weight::Note,
+                format!("{} turn at {:.0}% at least", self.ch.name, self.min_percent),
+                format!(
+                    "That is the slowest speed of these fans, so {} of the curve {} at {:.0}% as well.",
+                    if low == 1 { "one step".to_string() } else { format!("{low} steps") },
+                    if low == 1 { "runs" } else { "run" },
+                    self.min_percent
+                ),
+                None,
+            )
+        })
+    }
+
+    /// At 0 % a GPU's own driver has the fans, and it takes its time.
+    fn driver_keeps_on(&self) -> Option<Finding> {
+        let automatic =
+            self.facts.controls.iter().any(|c| c.zero_is_automatic && self.ch.control_ids.contains(&c.id));
+        let (out, rpm) = (self.column("out")?, self.record.column(&col::rpm(&self.ch.control_ids[0]))?);
+        let (mut stopped, mut turning, mut since) = (0u32, 0u32, None);
+        for ((t, out), rpm) in self.record.t.iter().zip(out).zip(rpm) {
+            if *out > 0.01 {
+                since = None;
+            } else if t - *since.get_or_insert(*t) > 30.0 {
+                stopped += 1;
+                turning += u32::from(*rpm > 0.0);
+            }
+        }
+        if !automatic || stopped < 3600 || turning * 10 < stopped {
+            return None;
+        }
+        Some(self.found(
+            Weight::Note,
+            "The graphics driver keeps its fans on".into(),
+            format!(
+                "At 0% the driver decides, and there is no way around it. It kept them turning for {:.0}% of the time in which \
+                 the curve asked for a stop.",
+                f64::from(turning) * 100.0 / f64::from(stopped)
+            ),
+            None,
+        ))
+    }
+}
+
+/// How often a standing fan got a duty at which it is known to turn, and what
+/// came of it.
+#[derive(Default)]
+struct Starts {
+    tries: u32,
+    fails: u32,
+    /// The duty of the last start that failed.
+    duty: f32,
+    /// Time that it stood still although it should have turned.
+    still_seconds: f64,
+}
+
+impl Starts {
+    fn count(t: &[f64], out: &[f32], rpm: &[f32], countable: Option<f64>) -> Self {
+        /// Any fan has run up after this.
+        const RUN_UP: f64 = 12.0;
+        // At which steady duties it has been seen turning, and so fast that a
+        // zero there is a standstill (see `health`). Below the lowest of them
+        // nothing is known.
+        let mut seen = [0u32; 101];
+        let mut since = 0;
+        let mut steady = vec![false; t.len()];
+        for i in 0..t.len() {
+            if (out[i] - out[since]).abs() > 0.4 || (i > 0 && t[i] - t[i - 1] > 60.0) {
+                since = i;
+            }
+            steady[i] = t[i] - t[since] >= RUN_UP;
+            if steady[i] && is_clear(rpm[i].into(), countable) {
+                seen[(out[i].round() as usize).min(100)] += 1;
+            }
+        }
+        let mut me = Self::default();
+        let Some(lowest) = (1..=100).find(|d| seen[*d] >= 30) else { return me };
+        let should_turn = |i: usize| out[i] > lowest as f32 - 0.5;
+        let mut standing: Option<f64> = None;
+        let mut i = 0;
+        while i < t.len() {
+            if !should_turn(i) {
+                if rpm[i] == 0.0 { standing.get_or_insert(t[i]); } else { standing = None }
+                i += 1;
+                continue;
+            }
+            let begin = i;
+            while i < t.len() && should_turn(i) {
+                if steady[i] && rpm[i] == 0.0 && i > 0 {
+                    me.still_seconds += (t[i] - t[i - 1]).min(5.0);
+                }
+                i += 1;
+            }
+            if standing.take().is_none_or(|s| t[begin] - s < 20.0) {
+                continue;
+            }
+            // From when it must turn, for as long as this start is judged.
+            let window = &t[begin..i];
+            let from = begin + window.partition_point(|x| *x < t[begin] + RUN_UP);
+            let to = begin + window.partition_point(|x| *x < t[begin] + 60.0);
+            // At the speed that was asked for: a higher one a little later gets
+            // any fan going and proves nothing.
+            let to = (from..to).find(|i| out[*i] > out[from] + 2.0).unwrap_or(to);
+            if to - from >= 5 {
+                me.tries += 1;
+                if rpm[from..to].iter().all(|r| *r == 0.0) {
+                    me.fails += 1;
+                    me.duty = out[from];
+                }
+            }
+        }
+        me
+    }
+}
+
+fn days(hours: f64) -> String {
+    match (hours / 24.0).round() as u32 {
+        0 | 1 => "day".into(),
+        n => format!("{n} days"),
+    }
+}
+
+/// The die was hot for a while and nothing would have stepped in.
+fn hot_without_guard(facts: &Facts, load: &dyn Fn(&[String]) -> Series) -> Option<Finding> {
+    let p = facts.profile;
+    if p.heat_guard_enabled {
+        return None;
+    }
+    let mut out = None;
+    for (part, role) in [("CPU", SensorRole::CpuDie), ("GPU", SensorRole::GpuDie)] {
+        let Some(id) = die(facts, role) else { continue };
+        let name = col::temp(&id);
+        let record = load(std::slice::from_ref(&name));
+        let limit = p.heat_guard_temp_c as f32;
+        let hot: f64 = record.column(&name).map_or(0.0, |v| {
+            record.t.windows(2).zip(v).filter(|(_, v)| **v >= limit).map(|(w, _)| (w[1] - w[0]).min(5.0)).sum()
+        });
+        if hot >= 120.0 {
+            let mut fixed = p.clone();
+            fixed.heat_guard_enabled = true;
+            out = Some(Finding {
+                weight: Weight::Advice,
+                channel: None,
+                title: format!("The {part} was above {limit:.0}° for {}", minutes(hot)),
+                text: format!(
+                    "The heat guard is off. It watches the {part}'s own temperature and runs its fans at {:.0}% or more \
+                     while it stays that hot, whatever the curves say.",
+                    p.heat_guard_percent
+                ),
+                fix: Some(Fix { label: "Turn the heat guard on".into(), profile: fixed, effect: None }),
+            });
+        }
+    }
+    out
+}
+
+/// A fan that turns and belongs to no channel.
+fn nobody_drives(facts: &Facts) -> Option<Finding> {
+    let free: Vec<&str> = facts
+        .controls
+        .iter()
+        .filter(|c| c.rpm.is_some_and(|r| r > 0.0))
+        .filter(|c| !facts.profile.channels.iter().any(|ch| ch.control_ids.contains(&c.id)))
+        .map(|c| name(facts, &c.id))
+        .collect();
+    (!free.is_empty()).then(|| Finding {
+        weight: Weight::Note,
+        channel: None,
+        title: if free.len() == 1 { "One fan is in no channel".into() } else { format!("{} fans are in no channel", free.len()) },
+        text: if free.len() == 1 {
+            format!("{} turns as the BIOS or its driver says. That is right for a pump; a fan can join a channel.", free[0])
+        } else {
+            format!("{} turn as the BIOS or their driver says. That is right for a pump; a fan can join a channel.", free.join(", "))
+        },
+        fix: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::SensorKind;
+    use crate::curve::CurvePoint;
+
+    fn sensor(id: &str, name: &str, role: SensorRole) -> SensorInfo {
+        SensorInfo { id: id.into(), name: name.into(), kind: SensorKind::Temp, role, value: None }
+    }
+
+    fn control(id: &str, name: &str) -> ControlInfo {
+        ControlInfo {
+            id: id.into(),
+            name: name.into(),
+            rpm: Some(700.0),
+            min_percent: None,
+            tach_floor_rpm: Some(293.0),
+            zero_is_automatic: false,
+            truth: None,
+        }
+    }
+
+    fn cooler() -> Profile {
+        let mut p = Profile {
+            stop_probe_enabled: false,
+            channels: vec![ChannelConfig {
+                name: "CPU cooler".into(),
+                sensor_ids: vec!["board".into()],
+                control_ids: vec!["fan1".into(), "fan2".into()],
+                points: vec![CurvePoint::new(20.0, 0.0), CurvePoint::new(42.0, 20.0), CurvePoint::new(85.0, 100.0)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        p.names.insert("fan1".into(), "Left fan".into());
+        p
+    }
+
+    /// Records two days, one row a second.
+    fn record(row: impl Fn(usize) -> Vec<(&'static str, f32)>) -> Series {
+        let mut s = Series::default();
+        for i in 0..100_000 {
+            s.push(i as f64, &row(i));
+        }
+        s
+    }
+
+    fn run(p: &Profile, s: &Series) -> Vec<Finding> {
+        let sensors = [sensor("die", "CPU die", SensorRole::CpuDie), sensor("board", "Board sensor", SensorRole::Other)];
+        let controls = [control("fan1", "Fan #1"), control("fan2", "Fan #2")];
+        let facts = Facts { profile: p, sensors: &sensors, controls: &controls, dies: DieTemps::default() };
+        checkup(&facts, &|_| s.clone())
+    }
+
+    #[test]
+    fn a_cooler_that_does_not_see_the_cpu_is_found_and_fixed() {
+        let p = cooler();
+        let s = record(|i| {
+            let die = if i % 10_000 < 600 { 95.0 } else { 50.0 };
+            vec![("t|die", die), ("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", 20.0), ("r|fan1", 340.0), ("r|fan2", 340.0)]
+        });
+        let all = run(&p, &s);
+        let f = &all[0];
+        assert_eq!(f.weight, Weight::Problem);
+        assert!(f.text.contains("95°") && f.text.contains("43°") && f.text.contains("Board sensor"), "{}", f.text);
+        assert_eq!(f.fix.as_ref().unwrap().profile.channels[0].sensor_ids, ["board", "die"]);
+        assert!(!all.iter().any(|f| f.title.contains("never came")), "one cause, one finding: {all:?}");
+        assert!(all.iter().any(|f| f.title.starts_with("The CPU was above 90°")));
+        // Fixed, the finding is gone.
+        let fixed = &f.fix.as_ref().unwrap().profile;
+        assert!(run(fixed, &s).iter().all(|f| !f.title.contains("does not see")));
+    }
+
+    #[test]
+    fn a_weak_fan_is_told_from_one_below_the_tach_limit() {
+        let p = cooler();
+        // A start every 1000 s from a stop to 20 %. Fan 1 fails every third
+        // time; fan 2 always turns.
+        let s = record(|i| {
+            let (n, at) = (i / 1000, i % 1000);
+            let on = at >= 500;
+            let fails = n % 3 == 0;
+            let rpm = |works: bool| if on && works && at > 503 { 620.0 } else { 0.0 };
+            vec![
+                ("ch|0|raw", 43.0),
+                ("ch|0|avg", 43.0),
+                ("ch|0|out", if on { 20.0 } else { 0.0 }),
+                ("r|fan1", rpm(!fails)),
+                ("r|fan2", rpm(true)),
+            ]
+        });
+        let all = run(&p, &s);
+        // The same when the curve moves on to 40 % half a minute later, which
+        // starts every fan.
+        let short = record(|i| {
+            let (n, at) = (i / 1000, i % 1000);
+            let out = if at < 500 { 0.0 } else if at < 530 { 20.0 } else { 40.0 };
+            let rpm = |works: bool| if at > 531 { 1100.0 } else if at > 503 && works { 620.0 } else { 0.0 };
+            vec![("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", out), ("r|fan1", rpm(n % 3 != 0)), ("r|fan2", rpm(true))]
+        });
+        assert!(run(&p, &short).iter().any(|f| f.text.contains("34 of 100 starts")));
+        let f = all.iter().find(|f| f.title == "Left fan does not always start").expect("by the name that the user gave");
+        assert!(f.text.contains("34 of 100 starts at 20%, 4 h 36 min in all"), "{}", f.text);
+        assert!(f.fix.as_ref().unwrap().profile.start_help_enabled);
+        // A fan that never shows a speed at 20 % is only too slow to see.
+        let slow = record(|i| {
+            let on = i % 1000 >= 500;
+            vec![("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", if on { 20.0 } else { 0.0 }), ("r|fan1", 0.0), ("r|fan2", 0.0)]
+        });
+        assert!(run(&p, &slow).iter().all(|f| !f.title.contains("not always start")));
+        // Nor is one that turns at 306 now and at 285 another time, which
+        // reads 0. The recorded "System Fan #1" did that for 17 hours.
+        let near = record(|i| {
+            let on = i % 1000 >= 500;
+            let speed = if on && (i / 1000) % 3 != 0 { 306.0 } else { 0.0 };
+            vec![("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", if on { 20.0 } else { 0.0 }), ("r|fan1", speed), ("r|fan2", 340.0)]
+        });
+        assert!(run(&p, &near).iter().all(|f| !f.title.contains("not always start")));
+    }
+
+    #[test]
+    fn a_quiet_machine_gets_no_findings() {
+        let mut p = cooler();
+        p.channels[0].sensor_ids = vec!["die".into()];
+        p.channels[0].points[2].temp_c = 48.0;
+        let s = record(|_| {
+            vec![("t|die", 45.0), ("ch|0|raw", 45.0), ("ch|0|avg", 45.0), ("ch|0|out", 20.0), ("r|fan1", 340.0), ("r|fan2", 340.0)]
+        });
+        let all = run(&p, &s);
+        assert!(all.is_empty(), "{all:?}");
+        assert!(run(&p, &Series::default()).is_empty(), "and nothing is said without a record");
+    }
+
+    #[test]
+    fn a_fan_without_a_channel_is_named() {
+        let mut p = cooler();
+        p.channels[0].control_ids = vec!["fan1".into()];
+        let all = run(&p, &Series::default());
+        assert_eq!(all.len(), 1);
+        assert!(all[0].text.starts_with("Fan #2 turns"));
+    }
+}

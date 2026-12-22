@@ -1,6 +1,6 @@
 [package]
 name = "fan-ui"
-description = "fan-curves on-demand UI (talks to fan-daemon over IPC, exits fully on close)"
+description = "The window of Fan Curves (talks to fan-daemon, and ends when it is closed)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,13 +8,28 @@ repository.workspace = true
 
 [dependencies]
 fan-core = { path = "../fan-core" }
-eframe = { version = "0.31", default-features = false, features = [
-    "glow",
-    "default_fonts",
-    "wayland",
-    "x11",
-] }
 serde_json = "1"
-interprocess = "2"
-# Local UTC offset for the history strip's wall-clock readouts.
+# Local time, with the offset that was in force at each moment.
 time = { version = "0.3", features = ["local-offset"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics = "0.3"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -14,7 +14,6 @@ use interprocess::local_socket::{GenericNamespaced, Listener, ListenerOptions, S
 use serde::Serialize;
 use serde_json::json;
 
-use crate::legacy;
 use crate::shared::Shared;
 
 /// The daemon runs elevated and its clients do not, and the default rights of
@@ -76,10 +75,7 @@ fn text(answer: &impl Serialize) -> String {
 fn respond(line: &str, shared: &Shared) -> String {
     let request = match serde_json::from_str::<Request>(line) {
         Ok(r) => r,
-        Err(e) => {
-            return legacy::respond(line, shared)
-                .map_or_else(|| text(&Ack::failed(format!("bad request: {e}"))), |v| v.to_string())
-        }
+        Err(e) => return text(&Ack::failed(format!("bad request: {e}"))),
     };
     let ack = match request {
         Request::Ping => {
@@ -88,11 +84,7 @@ fn respond(line: &str, shared: &Shared) -> String {
                 text(&json!({ "ok": true, "version": i.version, "simulated": i.simulated, "backend": i.backend }))
             })
         }
-        Request::Status { after } => {
-            let mut status = serde_json::to_value(shared.status(after)).expect("a status serializes");
-            status["history"] = legacy::bounds(shared);
-            return status.to_string();
-        }
+        Request::Status { after } => return text(&shared.status(after)),
         Request::Profile => {
             return shared.view(|v| {
                 text(&ProfileReply {
@@ -130,7 +122,6 @@ fn respond(line: &str, shared: &Shared) -> String {
         }
         Request::ClearHistory => {
             shared.record.lock().unwrap().clear_history();
-            shared.old_history.lock().unwrap().iter_mut().for_each(|h| h.clear());
             shared.event(Kind::User, "history cleared");
             Ack::done()
         }
@@ -236,6 +227,9 @@ pub fn guard_message(trip: &GuardTrip) -> String {
 
 #[cfg(windows)]
 fn set_autostart(shared: &Shared, enabled: bool) -> Ack {
+    if shared.view(|v| v.inventory.simulated) {
+        return Ack::failed("a simulation does not start with Windows"); // the tasks are those of the real daemon
+    }
     let result = if enabled { crate::autostart::install() } else { crate::autostart::uninstall() };
     if let Err(e) = result {
         return Ack::failed(e.to_string());
@@ -259,7 +253,6 @@ mod tests {
     use crate::machine::Backend;
     use crate::record::Record;
     use crate::shared::AutostartCache;
-    use fan_core::history::HistorySample;
     use fan_core::{FanEngine, SimulatedBackend};
     use serde_json::Value;
 
@@ -407,24 +400,10 @@ mod tests {
     }
 
     #[test]
-    fn the_window_of_version_0_4_still_gets_its_history() {
-        let d = daemon("legacy");
-        let status = |avg: f64| {
-            let mut s = d.shared.engine.lock().unwrap().tick(0.0).remove(0);
-            s.effective_temp = avg;
-            s
-        };
-        for i in 0..5 {
-            let avg = if i == 2 { f64::NAN } else { 40.0 };
-            legacy::record(&d.shared, 100.0 + f64::from(i), &[status(avg)], (Some(4.5), None));
-        }
-        assert_eq!(d.ask(r#"{"cmd":"status"}"#)["history"], json!([{ "first": 0, "total": 5 }]));
-        let r = d.ask(r#"{"cmd":"history","channel":0,"start":1,"count":2}"#);
-        assert_eq!((r["start"].clone(), r["samples"].as_array().unwrap().len()), (json!(1), 2));
-        assert_eq!(r["samples"][1][1], Value::Null);
-        assert_eq!(r["samples"][0][4], 4.5);
-        assert_eq!(d.ask(r#"{"cmd":"history","channel":9}"#)["ok"], false);
-        let _ = HistorySample { wall: 0.0, avg: 0.0, raw: None, out: 0.0, cpu_ghz: None, gpu_ghz: None };
+    fn a_simulation_leaves_the_real_autostart_alone() {
+        let d = daemon("autostart");
+        assert_eq!(d.ask(r#"{"cmd":"set_autostart","enabled":false}"#)["ok"], false);
+        assert_eq!(d.ask(r#"{"cmd":"inventory"}"#)["autostart"], false);
     }
 
     #[test]

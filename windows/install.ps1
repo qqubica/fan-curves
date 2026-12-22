@@ -7,21 +7,31 @@
 #                   directory, so the script only swaps the files and restarts
 #                   the tasks.
 #
-# Both also (re)create the per-user Start-menu shortcut "Fan Curves", which
-# opens the UI. Its icon is the one embedded in fan-ui.exe.
+# An update is only kept when the new daemon proves that it drives the fans
+# ("fan-daemon --check": every command read back from the hardware). Otherwise
+# the version that ran before comes back by itself. It stays in the folder
+# "previous" until the next update:
+#
+#   Go back by hand:  windows\install.ps1 -Undo
 #
 # Between the daemon's shutdown and its restart the fans are on the BIOS curve,
-# the same safe state as Pause. The profile in %APPDATA%\FanCurves is not touched.
-param([switch]$SkipBuild)
+# the same safe state as Pause. The profile in %APPDATA%\FanCurves is not
+# touched; a copy of it goes into "previous" too.
+#
+# This file is ASCII: PowerShell 5.1 reads anything else wrongly.
+param([switch]$SkipBuild, [switch]$Undo)
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 $built = Join-Path $repo 'target\release'
 $install = Join-Path $env:LOCALAPPDATA 'Programs\FanCurvesRust'
+$previous = Join-Path $install 'previous'
+$profileFile = Join-Path $env:APPDATA 'FanCurves\profile.json'
 $binaries = 'fan-daemon.exe', 'fan-tray.exe', 'fan-ui.exe'
 $launchers = 'register-autostart.ps1', 'start-daemon.vbs'
 $tasks = 'FanCurvesDaemon', 'FanCurvesTray'
+$checkSeconds = 45
 
 # True when both logon tasks exist and start something inside $install.
 function Test-TasksRegistered {
@@ -37,13 +47,101 @@ function Test-TasksRegistered {
     return $true
 }
 
-# One IPC command to the running daemon; true when a daemon answered.
-# Start-Process keeps the client's stderr away from PowerShell 5.1, which
-# turns redirected native stderr into terminating errors.
-function Send-Daemon([string]$client, [string]$command) {
-    $process = Start-Process -FilePath $client -ArgumentList '--send', $command `
-        -WindowStyle Hidden -Wait -PassThru
-    return $process.ExitCode -eq 0
+function Start-Stack {
+    foreach ($name in $tasks) {
+        & schtasks.exe /Run /TN $name | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "The $name task did not start." }
+    }
+}
+
+# Run a program without a window. Returns its exit code and what it said; with
+# a redirection PowerShell 5.1 would turn its error output into exceptions.
+function Invoke-Tool([string]$file, [string]$arguments) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo $file, $arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $info.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $process = [System.Diagnostics.Process]::Start($info)
+    $errors = $process.StandardError.ReadToEndAsync()
+    $output = $process.StandardOutput.ReadToEnd()
+    $process.WaitForExit()
+    return @{ Code = $process.ExitCode; Text = ($output + $errors.Result).Trim() }
+}
+
+function Test-Daemon([string]$client) {
+    return (Invoke-Tool $client '--send ping').Code -eq 0
+}
+
+# Over IPC, so that the daemon hands the fans back before its file is replaced.
+function Stop-Stack([string]$client) {
+    if (Test-Daemon $client) {
+        $null = Invoke-Tool $client '--send shutdown'
+        for ($i = 0; $i -lt 30 -and (Test-Daemon $client); $i++) { Start-Sleep -Milliseconds 500 }
+        if (Test-Daemon $client) { throw 'The running daemon did not shut down.' }
+    }
+    # The tray and the window, but only the ones from the install directory.
+    Get-CimInstance Win32_Process | Where-Object {
+        $_.Name -in @('fan-tray.exe', 'fan-ui.exe') -and
+        $_.ExecutablePath -and
+        $_.ExecutablePath.StartsWith($install + '\', [StringComparison]::OrdinalIgnoreCase)
+    } | ForEach-Object {
+        $process = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+        if ($process) {
+            Stop-Process -Id $process.Id
+            if (-not $process.WaitForExit(10000)) { throw "$($_.Name) (pid $($process.Id)) did not exit." }
+        }
+    }
+}
+
+function Copy-Files([string[]]$files, [string]$to) {
+    New-Item -ItemType Directory -Path $to -Force | Out-Null
+    foreach ($file in $files) {
+        # A process that has just ended can hold its file for a moment.
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Copy-Item -LiteralPath $file -Destination $to -Force
+                break
+            } catch [System.IO.IOException] {
+                if ($attempt -ge 20) { throw }
+                Start-Sleep -Milliseconds 250
+            }
+        }
+    }
+}
+
+# The daemon answers within a second or two; give a slow PC twenty.
+function Wait-Daemon([string]$client) {
+    for ($i = 0; $i -lt 40; $i++) {
+        if (Test-Daemon $client) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+# What an installed daemon says about itself and its fans; Good = keep it.
+function Get-Verdict([string]$daemon) {
+    if (-not (Wait-Daemon $daemon)) {
+        return @{ Good = $false; Text = 'The new daemon did not come up.' }
+    }
+    $ping = (Invoke-Tool $daemon '--send ping').Text | ConvertFrom-Json
+    if ($ping.simulated) {
+        return @{ Good = $false; Text = 'A simulated daemon answered in place of the real one.' }
+    }
+    $check = Invoke-Tool $daemon "--check $checkSeconds"
+    return @{ Good = ($check.Code -eq 0); Text = $check.Text }
+}
+
+function Restore-Previous {
+    $files = $binaries + $launchers | ForEach-Object { Join-Path $previous $_ } | Where-Object { Test-Path $_ }
+    if (-not ($files -like '*fan-daemon.exe')) { throw "There is no earlier version in $previous" }
+    $client = Join-Path $previous 'fan-daemon.exe'
+    Stop-Stack $client
+    Copy-Files $files $install
+    Start-Stack
+    if (-not (Wait-Daemon $client)) { throw "The earlier version is back in $install, but its daemon does not answer." }
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -51,6 +149,13 @@ $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $elevated -and -not (Test-TasksRegistered)) {
     throw 'The logon tasks are not registered yet. Run this script once from an elevated PowerShell.'
+}
+$daemon = Join-Path $install 'fan-daemon.exe'
+
+if ($Undo) {
+    Restore-Previous
+    Write-Output "The version before the last update runs again: $((Invoke-Tool $daemon '--send ping').Text)"
+    return
 }
 
 if (-not $SkipBuild) {
@@ -62,48 +167,34 @@ foreach ($name in $binaries) {
     if (-not (Test-Path (Join-Path $built $name))) { throw "Missing build output: $name" }
 }
 
-# Stop the running daemon over IPC so it hands the fans back to the BIOS
-# before its executable is replaced.
-$client = Join-Path $built 'fan-daemon.exe'
-if (Send-Daemon $client 'ping') {
-    $null = Send-Daemon $client 'shutdown'
-    $running = $true
-    for ($i = 0; $i -lt 20 -and $running; $i++) {
-        Start-Sleep -Milliseconds 500
-        $running = Send-Daemon $client 'ping'
+$isUpdate = Test-Path $daemon
+if ($isUpdate) {
+    $old = $binaries + $launchers | ForEach-Object { Join-Path $install $_ } | Where-Object { Test-Path $_ }
+    if (Test-Path $profileFile) { $old += $profileFile }
+    Copy-Files $old $previous
+}
+# Commands go through a copy that is known to work and that no later step
+# replaces: the new one can be what is broken.
+$client = Join-Path $(if ($isUpdate) { $previous } else { $built }) 'fan-daemon.exe'
+Stop-Stack $client
+try {
+    Copy-Files (@($binaries | ForEach-Object { Join-Path $built $_ }) +
+        @($launchers | ForEach-Object { Join-Path $PSScriptRoot $_ })) $install
+    if ($elevated) {
+        $registered = Invoke-Tool $daemon '--install-autostart'
+        if ($registered.Code -ne 0) { throw "Could not register the logon tasks. $($registered.Text)" }
     }
-    if ($running) { throw 'The running daemon did not shut down; nothing was replaced.' }
+    Start-Stack
+    Write-Output "Installed. Watching whether the new daemon really drives the fans (up to $checkSeconds s)."
+    $verdict = Get-Verdict $daemon
+} catch {
+    $verdict = @{ Good = $false; Text = "$_" }
 }
 
-# Stop the tray and UI, but only the ones running from the install directory.
-Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -in @('fan-tray.exe', 'fan-ui.exe') -and
-    $_.ExecutablePath -and
-    $_.ExecutablePath.StartsWith($install + '\', [StringComparison]::OrdinalIgnoreCase)
-} | ForEach-Object {
-    $process = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
-    if ($process) {
-        Stop-Process -Id $process.Id
-        if (-not $process.WaitForExit(10000)) {
-            throw "$($_.Name) (pid $($process.Id)) did not exit; nothing was replaced."
-        }
-    }
-}
-
-New-Item -ItemType Directory -Path $install -Force | Out-Null
-$files = @($binaries | ForEach-Object { Join-Path $built $_ }) +
-         @($launchers | ForEach-Object { Join-Path $PSScriptRoot $_ })
-foreach ($file in $files) {
-    # A just-exited process can hold its image locked for a moment.
-    for ($attempt = 1; ; $attempt++) {
-        try {
-            Copy-Item -LiteralPath $file -Destination $install -Force
-            break
-        } catch [System.IO.IOException] {
-            if ($attempt -ge 20) { throw }
-            Start-Sleep -Milliseconds 250
-        }
-    }
+if (-not $verdict.Good) {
+    if (-not $isUpdate) { throw "Installed in $install, but it does not work yet: $($verdict.Text)" }
+    Restore-Previous
+    throw "The new version did not pass its check, so the one before runs again. What was wrong: $($verdict.Text)"
 }
 
 # Per-user Start-menu entry. Rewritten on every run, so it always points at
@@ -117,25 +208,6 @@ $shortcut.IconLocation = "$ui,0"
 $shortcut.Description = 'Fan Curves: MacBook-like fan control'
 $shortcut.Save()
 
-$daemon = Join-Path $install 'fan-daemon.exe'
-if ($elevated) {
-    & $daemon --install-autostart
-    if ($LASTEXITCODE -ne 0) { throw 'Could not register the logon tasks.' }
-}
-
-foreach ($name in $tasks) {
-    & schtasks.exe /Run /TN $name | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Installed, but the $name task did not start." }
-}
-
-# The install is only done once the new daemon answers from real hardware.
-$up = $false
-for ($i = 0; $i -lt 40 -and -not $up; $i++) {
-    Start-Sleep -Milliseconds 500
-    $up = Send-Daemon $daemon 'ping'
-}
-if (-not $up) { throw 'Installed, but the daemon did not come up. Run fan-daemon.exe from an elevated shell to see why.' }
-$ping = & $daemon --send ping | ConvertFrom-Json
-if ($ping.simulated) { throw 'A simulated daemon answered on the production socket; the hardware daemon is not running.' }
-Write-Output "Fan Curves $($ping.version) installed at $install"
-Write-Output "Backend: $($ping.backend)"
+Write-Output $verdict.Text
+Write-Output "Fan Curves is installed in $install"
+if ($isUpdate) { Write-Output 'The version before it is kept; "windows\install.ps1 -Undo" brings it back.' }

@@ -15,7 +15,7 @@ use crate::exit;
 use crate::machine::Backend;
 use crate::record::Record;
 use crate::shared::{AutostartCache, Shared};
-use crate::{assign, import, ipc, legacy};
+use crate::{assign, import, ipc};
 
 pub struct Options {
     pub sim: bool,
@@ -238,7 +238,6 @@ fn tick(shared: &Shared, now: f64, verbose: bool) {
     }
     let channels = engine.tick(now);
     let t = unix_now();
-    let clocks = (engine.backend().cpu_clock_ghz(), engine.backend().gpu_clock_ghz());
     let mut record = shared.record.lock().unwrap();
     record.set_on_disk(engine.profile().telemetry_logging_enabled);
     if let Some(trip) = engine.take_guard_trip() {
@@ -250,7 +249,6 @@ fn tick(shared: &Shared, now: f64, verbose: bool) {
     record.tick(t, engine.backend(), &channels);
     let last = record.journal().last();
     drop(record);
-    legacy::record(shared, t, &channels, clocks);
     if verbose {
         print_tick(t, &channels);
     }
@@ -387,10 +385,7 @@ pub fn local_time(t: f64) -> clock::Civil {
 }
 
 pub fn event_line(e: &Event) -> String {
-    match &e.channel {
-        Some(channel) => format!("{}  {channel}: {}", local_time(e.t), e.text),
-        None => format!("{}  {}", local_time(e.t), e.text),
-    }
+    format!("{}  {}", local_time(e.t), e.sentence())
 }
 
 fn print_event(e: &Event) {

@@ -18,9 +18,9 @@ pub mod filter;
 pub mod gate;
 pub mod guard;
 pub mod health;
-pub mod history;
 pub mod hwmon;
 pub mod icon;
+pub mod insight;
 pub mod journal;
 pub mod kick;
 pub mod probe;
@@ -51,5 +51,6 @@ pub use engine::{
 pub use filter::ResponseFilter;
 pub use kick::IdleKick;
 pub use probe::StopProbe;
+pub use proto::{ControlInfo, SensorInfo};
 pub use profile::{ChannelConfig, ChannelTuning, HeatSources, Profile, TuningSnapshot};
 pub use sim::SimulatedBackend;

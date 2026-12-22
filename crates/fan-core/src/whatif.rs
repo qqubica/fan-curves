@@ -332,11 +332,17 @@ impl Stats {
 /// The run that would have been.
 #[derive(Debug, Clone, Default)]
 pub struct Replay {
-    /// Temperature and duty for every recorded moment; NaN in gaps.
+    /// Temperature, rolling average and duty for every recorded moment; NaN
+    /// in gaps.
     pub temp: Vec<f32>,
+    pub average: Vec<f32>,
     pub out: Vec<f32>,
     pub stats: Stats,
 }
+
+/// From here on a graphics driver keeps its fans on, whatever it did when the
+/// card was cool.
+const DRIVER_RUNS_C: f64 = 62.0;
 
 /// Gaps longer than this start the controller afresh, as a restart does.
 const GAP_SECONDS: f64 = 60.0;
@@ -346,13 +352,13 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
     let n = rec.t.len();
     let mut out = Replay {
         temp: Vec::with_capacity(n),
+        average: Vec::with_capacity(n),
         out: Vec::with_capacity(n),
         stats: Stats::default(),
     };
     let curve = FanCurve::new(&ch.points);
     let mut controller = ChannelController::default();
     let mut deviation = 0.0;
-    let mut averages: Vec<f32> = Vec::with_capacity(n);
     let (mut seconds, mut silent, mut duty_seconds) = (0.0, 0.0, 0.0);
     struct Before {
         t: f64,
@@ -371,6 +377,7 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
         }
         if recorded.is_nan() {
             out.temp.push(f32::NAN);
+            out.average.push(f32::NAN);
             out.out.push(f32::NAN);
             continue;
         }
@@ -383,14 +390,16 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
         let driver_started = i > 0 && rec.share[i - 1] <= 0.0 && rec.hands_off[i] > 0.0;
         let share = if d.output > 0.01 {
             rec.fans.share(d.output)
+        } else if rec.fans.min_percent > 0.0 && temp >= DRIVER_RUNS_C {
+            rec.fans.share(rec.fans.min_percent).max(rec.hands_off[i].into())
         } else if turning || driver_started || before.is_none() {
             f64::from(rec.hands_off[i])
         } else {
             0.0
         };
         out.temp.push(temp as f32);
+        out.average.push(d.average as f32);
         out.out.push(d.output as f32);
-        averages.push(d.average as f32);
         if let Some(b) = &before {
             seconds += dt;
             if b.share <= 0.0 { silent += dt } else { duty_seconds += b.output * dt }
@@ -404,6 +413,7 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
         let is = cooling.rate(share);
         deviation += next * ((was - is) * (recorded - AMBIENT_C).max(0.0) - is * deviation);
     }
+    let mut averages: Vec<f32> = out.average.iter().copied().filter(|v| !v.is_nan()).collect();
     averages.sort_by(f32::total_cmp);
     let at = |q: f64| averages.get((q * averages.len().saturating_sub(1) as f64) as usize).map_or(0.0, |v| f64::from(*v));
     out.stats.hours = seconds / 3600.0;

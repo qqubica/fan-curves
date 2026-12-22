@@ -5,7 +5,7 @@ ignore short temperature spikes entirely, and ramp up smoothly only under
 *sustained* load — the way Apple laptops manage their fans, applied to your
 motherboard's fan headers and NVIDIA GPU fans.
 
-![Fan Curves](docs/screenshot.png)
+![The window: the curve over the temperatures of the last day](docs/screenshot.png)
 
 ## Why
 
@@ -24,44 +24,80 @@ Fan Curves does the same for a desktop:
   holds one speed across a whole temperature range instead of constantly
   micro-adjusting.
 - **Stepping down is deliberate**: the average must fall below the band by a
-  hysteresis margin *and stay there* for a hold period before the fan slows.
-  No flapping at band edges. Optionally the fan stays at the highest speed it
-  reached until the curve asks for a speed several steps lower ("Step down
-  after", 1–5 steps), then drops straight there.
-- **Slew-rate limiting** makes every change a gradual, barely audible glide
-  instead of a jump.
-- **Stopped means stopped**: a 0 % floor at idle, plus *zero snap* — any target
-  below a threshold (default 20 %) runs the fan at 0 % instead of a slow crawl.
-- **Stop probe**: a fan that has been running steadily with stable temperatures
-  gets trial-stopped; if the temperature holds, it stays off. If the trial fails,
-  a backoff prevents on/off cycling.
-- **Stopped-fan kick** (optional, off by default): periodically spins stopped
-  fans for a few seconds.
+  margin *and stay there* for a while before the fan slows. Optionally the fan
+  keeps its highest speed until the curve asks for one several steps lower.
+- **Every change is a glide**: ramp rates make it barely audible.
+- **Stopped means stopped**: 0 % at idle, and a speed too low to do anything
+  becomes a stop instead of a slow crawl.
+- **Trial stops**: a fan that has been running at a steady temperature is
+  stopped to see whether it is needed. If the temperature holds, it stays off.
+- **Calm stops**: a fan that had to start again soon after a stop runs on for a
+  while before the next one. That ends the endless on and off at the first step
+  of a curve.
+
+## A window that knows what happened
+
+The curve is drawn over your own PC's temperatures. The gray bars show where the
+average was in the last week, the steps that it never reached are dim, and the
+orange dot is now.
+
+**Drag a step and see what it would have done.** While you drag, the last seven
+days run again with the new curve: how often the fans would have started, how
+much of the time they would have been off, how fast they would have turned, how
+warm it would have become. The run uses the same controller as the real one, and
+it accounts for the heat that other fan speeds would have left behind.
+
+![Dragging a step: before and after, over the recorded day](docs/preview.png)
+
+- **Every start and stop has its reason**, in words: "GPU fans stopped: the
+  average fell to 34.9°". A click on it goes to that moment in the history.
+- **The checkup** reads the last seven days and says what does not work or could
+  work better: a CPU cooler that follows a sensor which does not see the CPU, a
+  fan that does not start at a low speed, fans that start a hundred times a day.
+  Where a setting helps, one click changes it, and Ctrl+Z takes it back.
+- **History** from ten minutes to thirty days: temperature, fan speed, and the
+  clock of what the fans cool. About 1 MB a day, all of it on your PC.
+
+## Safe by construction
+
+- **Every way out gives the fans back** to the BIOS or the graphics driver:
+  pause, exit, shutdown, sleep, a lost sensor, a failed write — and a crash. The
+  daemon runs as three processes: a guardian, the engine, and a host for the
+  graphics driver's library, which is the part that crashes. When the engine
+  dies or hangs, the guardian returns the fans and starts it again within
+  seconds.
+- **Every command is read back** from the hardware. If another program changes a
+  fan, it is noticed, corrected and reported.
+- **Heat guard**: when the CPU's or GPU's own temperature stays too high, its fans
+  speed up, whatever sensor the curve follows.
+- A fan that gets power and does not turn is reported by the tray icon.
+- **Pump headers are never assigned automatically.** You can assign one by hand, at
+  your own risk.
+- An update is kept only when the new version proves on your hardware that it
+  drives the fans. Otherwise the old one comes back by itself.
 
 ## How it is built
 
-Three small Rust programs:
+Three small Rust programs, about 5 MB together, without a runtime or a web view:
 
-- **`fan-daemon`** — the only resident part. Runs elevated and hidden, reads
-  the sensors, runs the control loop about once a second and writes the fan
-  duties. On pause, exit or a failed write it hands every fan back to the
-  BIOS or the GPU driver. About 1 MB on disk.
-- **`fan-tray`** — a tray icon at ordinary privilege: live temperatures in the
-  tooltip, pause/resume, and a way to open the window.
-- **`fan-ui`** — the window. Opens on demand, talks to the daemon over a local
-  socket, and exits completely when closed; fan control carries on without it.
+- **`fan-daemon`** — the only resident part that matters. Runs elevated and hidden,
+  reads the sensors, runs the control loop about once a second, writes the fan
+  duties and records what happens.
+- **`fan-tray`** — an icon at ordinary privilege: the state at a glance, stop,
+  pause and full speed in its menu, and a word when something is wrong.
+- **`fan-ui`** — the window, drawn with Direct2D in about 50 MB of memory. It opens
+  on demand and ends completely when closed; fan control goes on without it.
 
 ## Hardware support
 
 | | |
 |---|---|
-| Motherboard headers (Windows) | Nuvoton **NCT6686D** Super I/O (the NCT6683D and NCT6687D share the code path but are untested), driven natively through [PawnIO](https://pawnio.eu). Verified on an ASRock X870 Steel Legend WiFi. |
+| Motherboard headers (Windows) | Nuvoton **NCT6686D** Super I/O (the NCT6683D and NCT6687D share the code path but are untested), driven natively through [PawnIO](https://pawnio.eu). Built and used on an ASRock X870 Steel Legend WiFi. |
 | CPU temperature (Windows) | AMD Tctl and per-CCD temperatures (verified on a 9950X3D). |
 | GPU fans (Windows) | NVIDIA cards through the driver's NVML library. Verified on an RTX 5080. A 0 % target hands the fan to the driver's own idle fan-stop. |
-| Linux | `hwmon` sysfs backend. It compiles, but has not been run on real hardware yet. |
+| Linux | The daemon compiles with a `hwmon` backend, but has not been run on real hardware yet. It has a command line and no window. |
 
-Other Super I/O chips are not supported. **Pump headers are never assigned
-automatically** — you can assign one by hand, at your own risk.
+Other Super I/O chips are not supported.
 
 ## Install (Windows)
 
@@ -78,66 +114,59 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
 The script builds the three programs, copies them to
 `%LOCALAPPDATA%\Programs\FanCurvesRust`, registers two logon tasks (the daemon,
 elevated and hidden; the tray icon) and starts them. Run the same script again
-to update; an update needs no elevation.
+to update; an update needs no elevation. `install.ps1 -Undo` brings back the
+version before the last update.
 
-Only the tray icon appears at logon. Double-click it to open the window. On
-first start the daemon detects sensors and fans and applies the
-**Quiet (MacBook-like)** preset; every later edit is saved to
-`%AppData%\FanCurves\profile.json`.
+Only the tray icon appears at logon. Click it to open the window. On first start
+the daemon detects sensors and fans and applies the **Quiet (MacBook-like)**
+preset; every later edit is saved to `%AppData%\FanCurves\profile.json`.
 
-To uninstall: untick **Start with Windows** in the window (or run
-`fan-daemon.exe --uninstall-autostart` elevated), choose *Close tray*, stop the
-daemon with `fan-daemon.exe --send shutdown`, and delete the install folder.
+To uninstall: turn **Start with Windows** off in the window (or run
+`fan-daemon.exe --uninstall-autostart` elevated), close the tray icon with its
+menu, stop the daemon with `fan-daemon.exe --send shutdown`, and delete the
+install folder.
 
 ## Using it
 
-- **Presets**: `Quiet` (the default) or `Performance`. A preset overwrites the
-  curves and tuning but keeps your sensor and fan assignments; Ctrl+Z takes
-  the switch back.
-- **Curve**: drag points, double-click to add, right-click to remove,
-  Ctrl+Z / Ctrl+Y to undo and redo.
-- **Developer panel**: per-channel averaging window, hysteresis, hold, step-down
-  depth and ramp rates; safety floor, stop threshold, trial stops; which sensors and fans
-  each channel uses, with live readings.
-- **History strip**: ten minutes of average temperature, raw temperature and
-  commanded fan speed, with a marker for every fan stop and start. It also
-  shows the clock speed in GHz of what the fans cool: the CPU clock for the
-  CPU cooler, the GPU clock for the GPU fans, and both for the case fans. Scroll or
-  drag to look back over the last ~24 hours.
-- **Why-chip**: whenever the fan speed differs from what the curve says, a
-  chip on the chart explains why (ramping, waiting out a step-down, stopped
-  below the threshold, trial stop…).
-- **Pause** hands every fan back to the BIOS. In Developer mode, the **Run
-  all fans at N% speed** slider and **Stop the fans** are temporary overrides
-  for testing airflow or noise. Slide the slider fully left to turn it off.
-  At 100 % every detected fan header runs at full speed. Below 100 %, and for
-  the stop, only fans that a channel drives and that have a temperature
-  reading are held; the rest stay on the BIOS curve. The stop leaves GPU fans
-  to the driver. A stop ends by itself when any channel reaches the
-  trial-stop temperature limit (at most 80 °C). A speed below 100 % ends
-  there too, but only when the curve asks for a higher speed.
+- **Curve**: drag points, double-click to add, right-click to remove. Ctrl+Z and
+  Ctrl+Y undo and redo every change, not only those of the curve.
+- **Settings**: `Quiet` (the default) or `Performance`. They replace the curves and
+  the reaction, and keep which sensors and fans belong where.
+- **Developer mode** shows the rest: how each channel reacts, which sensors and
+  fans it has (with live values, names of your own, and a button that makes one
+  fan loud so that you find it), the journal and the checkup.
+- **History**: the wheel moves, Ctrl and the wheel zooms, dragging moves, a
+  double-click returns to now.
+- **Pause** hands every fan back to the BIOS. **All fans at one speed** and **Stop
+  all fans** are temporary: until you say so, for 15 minutes, or until it is
+  cool. At 100 % every fan header of the PC runs at full speed. Below that, and
+  for a stop, only fans that a channel drives and that have a temperature are
+  held, and heat ends it: a stop when a channel reaches the limit of the trial
+  stops (at most 80 °C), a slow speed when the curve asks for more.
 
-Logs for reviewing behaviour are in `%AppData%\FanCurves\logs`: a CSV row per
-channel per tick, and `behavior.txt` with only the changes.
+The daemon has a command line: `fan-daemon --help` lists it. `--journal` prints what
+happened and why, `--export` writes the history as CSV, `--check` says whether the
+running daemon really drives the fans.
 
 ## Build and test
 
 ```
 cargo test --workspace
-cargo run --release -p fan-ui -- --sim    # the full UI on simulated hardware
+cargo build --release
+target\release\fan-ui --sim    # everything on a simulated PC
 ```
 
-`--sim` fakes a modern CPU with idle spikes and load phases, so the whole UI
-and control loop can be tried without touching real fans. Nothing a simulation
-does is saved.
+`--sim` simulates a PC with a CPU, a graphics card and eight fans, with idle spikes
+and load phases, and lets it live through a day first, so that the history and
+the previews have something to show. Nothing that a simulation does is saved.
 
-Layout: `crates/fan-core` is the engine (curves, response filter, tick,
-simulation, Linux backend), `crates/fan-daemon` the daemon and Windows
-backends, `crates/fan-tray` and `crates/fan-ui` the tray and window,
-`windows/` the install scripts.
+Layout: `crates/fan-core` is the engine, the simulation, the recorded history, the
+preview and the checkup; `crates/fan-daemon` the daemon and the Windows backends;
+`crates/fan-tray` and `crates/fan-ui` the icon and the window; `windows/` the install
+scripts.
 
-The first versions of this project (v0.1.0–v0.3.1) were a .NET/WPF app; that
-code is in the git history at tag `v0.3.1`.
+This is the third generation. The first (v0.1.0–v0.3.1) was a .NET/WPF app, the
+second (0.4) the Rust port; both are in the git history.
 
 ## License
 

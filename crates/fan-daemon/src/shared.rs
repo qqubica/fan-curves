@@ -5,7 +5,6 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use fan_core::backend::HardwareBackend as _;
-use fan_core::history::ChannelHistory;
 use fan_core::journal::Kind;
 use fan_core::proto::{ControlInfo, HeatGuardState, Inventory, SensorInfo, Status};
 use fan_core::{ChannelStatus, FanEngine, Profile};
@@ -32,8 +31,6 @@ pub struct Shared {
     pub autostart: Arc<Mutex<AutostartCache>>,
     pub profile_path: PathBuf,
     pub read_only: bool,
-    /// What the window of version 0.4 asks for.
-    pub old_history: Mutex<Vec<ChannelHistory>>,
 }
 
 /// The state after the last tick or command.
@@ -97,7 +94,6 @@ impl Shared {
             autostart: Arc::new(Mutex::new(autostart)),
             profile_path,
             read_only,
-            old_history: Mutex::default(),
         };
         me.publish(&me.engine.lock().unwrap(), None);
         me
@@ -222,8 +218,18 @@ impl Shared {
         saver.edited = None;
         let profile = self.view(|v| v.profile.clone());
         let renamed = profile.name != saver.saved.name && profile.name != "Custom";
-        let changes =
-            if renamed { vec![format!("preset: {}", profile.name)] } else { profile.changes_from(&saver.saved) };
+        let inventory = self.view(|v| v.inventory.clone());
+        let name = |id: &str| {
+            let given = profile.names.get(id).cloned();
+            let sensor = || inventory.sensors.iter().find(|s| s.id == id).map(|s| s.name.clone());
+            let fan = || inventory.controls.iter().find(|c| c.id == id).map(|c| c.name.clone());
+            given.or_else(sensor).or_else(fan).unwrap_or_else(|| id.to_string())
+        };
+        let changes = if renamed {
+            vec![format!("preset: {}", profile.name)]
+        } else {
+            profile.changes_in_words(&saver.saved, &name)
+        };
         for text in changes {
             self.event(Kind::User, text);
         }
@@ -315,7 +321,7 @@ impl Shared {
     /// later question gets the new answer.
     pub fn autostart(&self) -> bool {
         #[cfg(windows)]
-        {
+        if !self.view(|v| v.inventory.simulated) {
             let mut cache = self.autostart.lock().unwrap();
             if !cache.refreshing && cache.checked.is_none_or(|t| t.elapsed() >= AUTOSTART_LIFE) {
                 cache.refreshing = true;

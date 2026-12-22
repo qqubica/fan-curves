@@ -15,6 +15,7 @@
 mod assign;
 #[cfg(windows)]
 mod autostart;
+mod check;
 #[cfg(windows)]
 mod cpuclock;
 #[cfg(windows)]
@@ -23,7 +24,6 @@ mod gpu;
 mod guardian;
 mod import;
 mod ipc;
-mod legacy;
 mod machine;
 #[cfg(windows)]
 mod nct6686;
@@ -61,6 +61,8 @@ fan-daemon --send COMMAND           ask the running daemon; COMMAND is a word
                                     (status, pause, apply, shutdown) or JSON
 fan-daemon --journal [HOURS]        what happened, and why
 fan-daemon --export [HOURS]         the recorded history as CSV
+fan-daemon --check [SECONDS]        whether the running daemon really drives the
+                                    fans, read back from the hardware
 fan-daemon --probe                  list sensors and fans; changes nothing
 
 fan-daemon --selftest-write HEADER [PERCENT]   write one motherboard header, give it back
@@ -75,6 +77,7 @@ enum Mode {
     Send(String),
     Journal(f64),
     Export(f64),
+    Check(f64),
     Probe,
     #[cfg_attr(not(windows), allow(dead_code))]
     TestHeader(usize, f64),
@@ -133,6 +136,7 @@ fn parse(args: Vec<String>) -> Result<(Mode, run::Options), String> {
             "--send" => mode = Mode::Send(args.next().ok_or("--send needs a command")?),
             "--journal" => mode = Mode::Journal(number(Some(24.0))?),
             "--export" => mode = Mode::Export(number(Some(24.0))?),
+            "--check" => mode = Mode::Check(number(Some(30.0))?),
             "--probe" => mode = Mode::Probe,
             "--selftest-write" => mode = Mode::TestHeader(number(None)? as usize, number(Some(40.0))?),
             "--selftest-gpu" => mode = Mode::TestGpu(number(None)? as usize, number(Some(50.0))?),
@@ -157,6 +161,7 @@ fn act(mode: Mode, options: &run::Options) -> i32 {
         Mode::Send(command) => send(&command),
         Mode::Journal(hours) => print_journal(hours),
         Mode::Export(hours) => export(hours),
+        Mode::Check(seconds) => check::run(seconds),
         #[cfg(windows)]
         Mode::Probe => probe(),
         #[cfg(windows)]

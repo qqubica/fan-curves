@@ -38,6 +38,22 @@ pub struct Event {
     pub text: String,
 }
 
+impl Event {
+    /// The event with its channel, as one reads it: "GPU fans stopped: the
+    /// average fell to 34.9°", "CPU cooler: 20% → 40%: …".
+    pub fn sentence(&self) -> String {
+        let verb = self.text.starts_with("started") || self.text.starts_with("stopped");
+        match &self.channel {
+            Some(c) if verb => format!("{c} {}", self.text),
+            Some(c) => format!("{c}: {}", self.text),
+            None => {
+                let mut text = self.text.chars();
+                text.next().map_or(String::new(), |first| first.to_uppercase().chain(text).collect())
+            }
+        }
+    }
+}
+
 const FILE: &str = "journal.jsonl";
 const OLD_FILE: &str = "journal-old.jsonl";
 /// About half a year of ordinary use.
@@ -223,7 +239,6 @@ mod tests {
             raw_temp: Some(52.0),
             effective_temp: 52.04,
             output_percent: out,
-            rpm: None,
             applied: true,
             target_percent: target,
             reason,

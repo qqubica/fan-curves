@@ -38,6 +38,25 @@ impl Client {
     }
 }
 
+/// Start the installed daemon. It needs administrator rights, which its logon
+/// task has and this process does not.
+#[cfg(windows)]
+pub fn start_daemon() -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if std::env::var_os("FAN_CURVES_SOCKET").is_some() {
+        return Err(io::Error::other("this belongs to another daemon than the installed one"));
+    }
+    let task = std::process::Command::new("schtasks")
+        .args(["/Run", "/TN", "FanCurvesDaemon"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if task.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other("its logon task is missing; windows/install.ps1 registers it"))
+}
+
 #[cfg(windows)]
 fn open(name: &str) -> io::Result<Stream> {
     use std::os::windows::fs::OpenOptionsExt;

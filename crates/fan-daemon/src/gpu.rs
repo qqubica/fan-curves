@@ -387,10 +387,16 @@ impl GpuLink {
     }
 
     /// 0 % means the driver's own policy, which stops the fans of a cool GPU.
+    ///
+    /// Less than the card's minimum is sent as that minimum. The card takes
+    /// 10 % and turns at 30 % all the same, but a STANDING fan does not always
+    /// start at it: in one recorded week, 12 of 540 starts failed, and the
+    /// fans then stood still for 16 hours in all.
     pub fn set(&mut self, id: &str, percent: f64) {
-        if self.controls.iter().any(|c| c.id == id) {
+        if let Some(c) = self.controls.iter().find(|c| c.id == id) {
             let p = if percent.is_finite() { percent.round().clamp(0.0, 100.0) as u32 } else { 0 };
-            self.wants.insert(id.to_string(), (p > 0).then_some(p));
+            let least = c.min_percent.unwrap_or(0.0).ceil() as u32;
+            self.wants.insert(id.to_string(), (p > 0).then_some(p.max(least)));
         }
     }
 
@@ -568,6 +574,9 @@ mod tests {
             assert!(l.holds(FAN));
         }
         assert_eq!(gpu.lock().unwrap().sets, 1);
+        tick(&mut l, 10.0);
+        assert!(l.holds(FAN));
+        assert_eq!(gpu.lock().unwrap().fan.percent, Some(30), "a standing fan does not always start at less");
         // 0 % is the driver's own policy, and that is not a speed of ours.
         tick(&mut l, 0.0);
         assert!(!gpu.lock().unwrap().fan.manual);

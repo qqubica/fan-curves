@@ -1127,3 +1127,50 @@ and the status field `full_speed` were replaced by `set_fixed_speed` and
 `fixed_speed`; the telemetry reason `FullSpeed` became `FixedSpeed`. At
 100 % the behavior is the old full speed. Below 100 % the override takes the
 fan stop's scope and guard (`docs/lessons/fixed-speed-override.md`).
+
+## 2026-12-22 — the third generation (1.0.0)
+
+Kuba: "You are responsible for creating third generation of the project. The first one is just do it. The second one is supposed to
+be kind of good. And the third one is supposed to be great."
+
+The control behaviour stayed: the reference traces pass unchanged, and an old profile runs as before, because every new switch is off
+in it. What changed is everything around it.
+
+**It started with the logs of a week** (2026-12-14 to 22, 316,152 ticks) and with what went wrong in them:
+
+- The CPU cooler and the case fans follow a sensor that does not see the CPU; half of the cooler's curve has never come
+  (`docs/this-pc.md`). Nobody could see that in the old window. This is why the curve is now drawn over the recorded temperatures, and why
+  there is a checkup.
+- The GPU fans started 109 times a day. Moving the first step does not end that, because the driver keeps the fans on at 0 % for as long
+  as it likes. Calm stops do.
+- A tick took 1.6 s, and gaps of ten seconds came under load. All headers now share one write phase, unchanged duties are not written,
+  and the daemon has a high priority class.
+- Two crashes had left the fans at their last duty. Hence the guardian, the separate process for the GPU library, and `firmware.json`
+  (`docs/lessons/daemon-crash-restart.md`).
+- System Fan #1 read 0 rpm for 17 hours. The first conclusion, a fan that fails to start, was wrong, and a detector built on it raised
+  false alarms until the recordings were read once more (`docs/lessons/zero-rpm-is-not-a-standstill.md`).
+
+**Decisions**
+
+- *The engine evolved in place, the window was written anew.* The engine had years of measured behaviour in it. The window was egui on
+  OpenGL: 115 MB, a GPU context on a PC whose graphics driver crashes. It is Direct2D in software now, 50 MB, open after 0.12 s, and the workspace needs 59 crates instead of
+  348.
+- *One controller, two users.* `controller.rs` is one channel's decision chain without hardware and clock. The engine runs it live, the
+  preview runs it over the recorded week.
+- *A preview must carry the heat.* A plain replay of recorded temperatures would promise silence for free, because the record contains the
+  cooling of the fans as they ran (`whatif.rs`).
+- *History moved from CSV files and a ring in memory to one compact file a day* that the window reads by itself. The logs of 0.4 are
+  imported once and stay where they are.
+- *An update proves itself.* The code for the chip was rewritten and cannot be tested without the chip; so `install.ps1` lets the hardware
+  decide and goes back to the old version when it says no.
+- *Left out on purpose*: a small panel at the tray icon (the whole window is as fast), and changes that the checkup makes by itself (it
+  proposes, the person decides).
+
+The README pictures were made with
+
+```
+fan-ui --sim --picture docs/screenshot.png channel 0 range 3600 tab journal scale 1.5 wait 5
+fan-ui --sim --picture docs/preview.png channel 1 range 86400 tab checkup scale 1.5 wait 8 drag 657,400,707,400
+```
+
+the second one some minutes after the start of the simulation, when the case fans were running.

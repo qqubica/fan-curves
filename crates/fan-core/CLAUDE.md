@@ -13,6 +13,7 @@ and the rules for the whole project.
 | `profile` | settings on disk |
 | `store`, `journal` | the recorded history, and what happened in words |
 | `whatif` | the preview: a curve run over recorded days |
+| `insight` | the checkup: what the record says about the settings, with fixes |
 | `proto`, `client` | what the daemon and its clients say to each other, and a client with the standard library only |
 | `sim`, `hwmon`, `backend` | the simulated PC, Linux, and the trait that both implement |
 
@@ -105,8 +106,9 @@ and the rules for the whole project.
   first step does not: the driver keeps the fans on at 0 % for as long as it
   likes, and a higher step only makes the cycle faster.
 - **Start help** (`StartHelpEnabled` default OFF, 40 % for 3 s): a fan that
-  starts from a stop gets a short push. One case fan of this PC does not start
-  at 20 % in three of ten cases (`docs/this-pc.md`).
+  starts from a stop gets a short push. For fans that need more to break away
+  than to keep turning (the Arctic P14 Pros that this PC had needed 27 %). No fan
+  of this PC needs it now; the checkup offers it when a record shows the need.
 - **Heat guard** (`HeatGuardEnabled`, missing in an old profile = OFF; 90 °C,
   15 s, 60 %): when the CPU's or GPU's OWN temperature stays above the limit,
   every channel that cools that part (`ChannelConfig::heat_sources`) runs at
@@ -114,7 +116,9 @@ and the rules for the whole project.
   out with the channel's slew. It reads sensors by `SensorRole`, which a backend
   sets from the register it reads and never from a name.
 - **Fans that do not turn** (`health`): 0 rpm for a minute at a duty at which
-  the same fan has been seen turning. Reported once, shown per fan
+  the same fan has been seen turning clearly, at 1.3 times the slowest speed that
+  the tachometer can count. Below that a zero proves nothing
+  (`docs/lessons/zero-rpm-is-not-a-standstill.md`). Reported once, shown per fan
   (`ChannelStatus::stuck`), and pushed again when start help is on.
 - **Stopped-fan kick** (`IdleKickEnabled` default OFF): a driven channel at
   0 % for `IdleKickStoppedSeconds` spins to `IdleKickPercent` for
@@ -212,6 +216,24 @@ cooling rates measured from the record itself (`Cooling::fit`, from the change o
 slope when a fan starts or stops). The module's head has the equation. `calmer`
 searches for the smallest change that ends most of the starts and never offers
 one that runs the fans more than now if any other does.
+
+From 62° on a card's driver is taken to keep its fans on at 0 %, whatever the record
+says about cooler hours: a changed curve can stop them at temperatures at which the
+recorded one never did.
+
+## The checkup
+
+`insight::checkup` looks for what a person would have to dig out of the logs: a CPU cooler
+whose sensor does not see the CPU, fans that start too often, a fan that does not always
+start, steps that never came, a card's minimum speed, a driver that keeps its fans on, heat
+without the heat guard, a fan without a channel.
+
+- **Every finding needs evidence from the record**, with the numbers in its text. It says
+  nothing when it does not know. `Weight::Problem` is for things that do not work,
+  `Advice` for a better setting, `Note` for what is good to know.
+- **A fix is a whole profile** that the person accepts and can undo. The checkup never
+  changes anything itself.
+- One cause gives one finding.
 
 ## Linux backend
 

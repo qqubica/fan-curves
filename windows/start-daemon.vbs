@@ -3,12 +3,11 @@
 ' Windows Script Host is a GUI-subsystem process, so its hidden Run starts the
 ' console-subsystem daemon without flashing a console window at logon.
 '
-' It also restarts the daemon after a crash. A fault inside a driver library
-' (nvml.dll after a GPU driver reset, 2026-11-13) kills the process without
-' unwinding, so the fan headers stay frozen at the last written duty and
-' nothing manages them until someone notices. Exit codes 0 (shutdown over
-' IPC), 1 (refused to start) and 2 (bad arguments) are final; anything else
-' is a crash and gets a restart, up to five in quick succession.
+' It is also the last line behind the daemon's own guardian. That one gives the
+' fans back and starts the engine again when it crashes or hangs (guardian.rs);
+' this loop is there for a crash of the guardian itself. Exit codes 0 (shutdown
+' over IPC), 1 (refused to start) and 2 (bad arguments) are final; anything
+' else is a crash and gets a restart, up to five in quick succession.
 Const QUICK_SECONDS = 60
 Const MAX_QUICK_CRASHES = 5
 
