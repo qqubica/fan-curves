@@ -1186,7 +1186,5 @@ The README pictures were made with
 
 ```
 fan-ui --sim --picture docs/screenshot.png channel 0 range 3600 tab journal scale 1.5 wait 5
-fan-ui --sim --picture docs/preview.png channel 1 range 86400 tab checkup scale 1.5 wait 8 drag 657,400,707,400
+fan-ui --sim --picture docs/preview.png channel 2 range 86400 tab checkup scale 1.5 wait 8 drag 573,368,648,368
 ```
-
-the second one some minutes after the start of the simulation, when the case fans were running.
