@@ -401,3 +401,76 @@ fn print_tick(t: f64, channels: &[fan_core::ChannelStatus]) {
         .collect();
     println!("{}  {}", local_time(t), line.join(" | "));
 }
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+
+    fn simulation(dir: &Path, on_disk: bool) -> (FanEngine<Backend>, Record) {
+        let _ = std::fs::remove_dir_all(dir);
+        let mut hw = Backend::Sim(Box::new(SimulatedBackend::new()));
+        let mut profile = Profile::mac_book_like();
+        assign::wait_for_readings(&mut hw, &profile);
+        assign::auto_assign(&mut profile, &hw);
+        let mut record = Record::open(dir);
+        record.set_on_disk(on_disk);
+        let mut engine = FanEngine::new(hw, profile);
+        engine.apply();
+        (engine, record)
+    }
+
+    /// The day that every simulation lives through before it answers, with a clock on it. A measurement and
+    /// not a test: `cargo test --release -p fan-daemon timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn timing_of_a_simulated_day() {
+        let dir = std::env::temp_dir().join(format!("fan-curves-timing-{}", std::process::id()));
+        let runs: usize = std::env::var("FAN_CURVES_TIMING_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let middle = |mut ms: Vec<f64>| {
+            ms.sort_by(f64::total_cmp);
+            (ms[ms.len() / 2], ms[0])
+        };
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let mut whole = Vec::new();
+        for _ in 0..runs {
+            let (mut engine, mut record) = simulation(&dir, true);
+            let began = Instant::now();
+            let seconds = live_through_a_day(&mut engine, &mut record);
+            whole.push(ms(began.elapsed()));
+            assert_eq!(seconds, 86_400.0, "a release build lives a whole day");
+        }
+        let (median, fastest) = middle(whole);
+        println!("{:<44} median {median:>9.2} ms   fastest {fastest:>9.2} ms", "a simulated day (live_through_a_day)");
+
+        // Where it goes: the same loop with a clock on each part, with files and without.
+        for on_disk in [true, false] {
+            let (mut ticks, mut records) = (Vec::new(), Vec::new());
+            let mut events = 0;
+            for _ in 0..runs {
+                let (mut engine, mut record) = simulation(&dir, on_disk);
+                let (mut tick, mut write) = (Duration::ZERO, Duration::ZERO);
+                for s in 0..86_400u32 {
+                    let a = Instant::now();
+                    let channels = engine.tick(s.into());
+                    let b = Instant::now();
+                    let t = 1_797_900_000.0 + f64::from(s);
+                    for (kind, note) in engine.take_notes() {
+                        record.event(t, kind, note);
+                    }
+                    record.tick(t, engine.backend(), &channels);
+                    tick += b - a;
+                    write += b.elapsed();
+                }
+                events = record.journal().last();
+                ticks.push(ms(tick));
+                records.push(ms(write));
+            }
+            let what = if on_disk { "with files" } else { "in memory only" };
+            let ((tick, _), (write, _)) = (middle(ticks), middle(records));
+            println!(
+                "  {what:<15} the engine's ticks {tick:>8.2} ms, the record {write:>8.2} ms ({events} journal entries)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

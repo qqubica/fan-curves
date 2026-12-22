@@ -282,4 +282,152 @@ mod tests {
         let d = by_degree(&[0.0, 30_000.0, 30_005.0], &[40.0, 60.0, f32::NAN], &[vec![0; 3], vec![0; 3]]);
         assert_eq!((d[40].share, d[60].share), (0.5, 0.5));
     }
+
+    /// The jobs of the worker on a recorded history, with a clock on each. A measurement and not a test:
+    /// `FAN_CURVES_TIMING=<folder> cargo test --release -p fan-ui timing -- --ignored --nocapture`.
+    /// The folder holds `history/`, `profile.json`, and the answers of `fan-daemon --send inventory`,
+    /// `status` and `recent` as `inventory.json`, `status.json` and `recent.json`. The end of the record
+    /// counts as now, so the same folder is the same work on any day. The lines after the times say what
+    /// came out, to compare two versions.
+    #[test]
+    #[ignore = "a measurement, and it needs a recorded history"]
+    fn timing_of_the_jobs_on_a_recorded_history() {
+        use std::time::Instant;
+        let folder = PathBuf::from(std::env::var_os("FAN_CURVES_TIMING").expect("FAN_CURVES_TIMING names the folder"));
+        let dir = folder.join("history");
+        let text = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap_or_default();
+        let mut profile: Profile = serde_json::from_str(&text("profile.json")).expect("profile.json");
+        profile.sanitize();
+        let inventory: Inventory = serde_json::from_str(&text("inventory.json")).expect("inventory.json");
+        let recent: Recent = serde_json::from_str(&text("recent.json")).unwrap_or_default();
+        let dies = serde_json::from_str::<fan_core::proto::Status>(&text("status.json")).map(|s| s.dies).unwrap_or_default();
+        let now = store::read(&dir, 0.0, f64::MAX / 2.0, |_| false).t.last().copied().expect("a history") + 1.0;
+        let runs: usize = std::env::var("FAN_CURVES_TIMING_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+
+        let total = std::cell::Cell::new(0.0);
+        let time = |name: &str, counts: bool, job: &mut dyn FnMut()| {
+            let mut ms: Vec<f64> = (0..runs)
+                .map(|_| {
+                    let began = Instant::now();
+                    job();
+                    began.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            total.set(total.get() + if counts { ms[runs / 2] } else { 0.0 });
+            println!("{name:<44} median {:>9.2} ms   fastest {:>9.2} ms", ms[runs / 2], ms[0]);
+        };
+        let question = |channel: usize, changed: Option<Profile>| Question {
+            dir: dir.clone(),
+            channel,
+            settled: profile.clone(),
+            changed,
+            inventory: inventory.clone(),
+            era: 0,
+        };
+
+        println!("{} runs of each, now = {now:.0}", runs);
+        time("the last day (History::load)", true, &mut || drop(History::load(&dir, &recent, now)));
+        for channel in 0..profile.channels.len() {
+            let q = question(channel, None);
+            time(&format!("preview of channel {channel}, first time"), channel == 0, &mut || {
+                drop(answer(&q, &mut None, now))
+            });
+        }
+        time("checkup", true, &mut || drop(checkup(&dir, &profile, &inventory, dies, now)));
+        println!("{:<44} median {:>9.2} ms   (day + preview of channel 0 + checkup)", "a window opens", total.get());
+        for channel in 0..profile.channels.len() {
+            let mut memory = None;
+            drop(answer(&question(channel, None), &mut memory, now));
+            let mut step = 0.0f64;
+            time(&format!("preview of channel {channel}, a step of a drag"), false, &mut || {
+                step += 1.0;
+                let mut changed = profile.clone();
+                changed.channels[channel].points[1].temp_c += step.min(5.0);
+                drop(answer(&question(channel, Some(changed)), &mut memory, now));
+            });
+        }
+        time("the month of channel 0 (Coarse::load)", false, &mut || {
+            drop(Coarse::load(&dir, 0, now - 31.0 * 86_400.0, now))
+        });
+
+        // What came out.
+        let day = History::load(&dir, &recent, now);
+        println!("day: {} ticks, {} columns", day.len(), day.names().len());
+        for channel in 0..profile.channels.len() {
+            let mut changed = profile.clone();
+            changed.channels[channel].points[1].temp_c += 3.0;
+            let a = answer(&question(channel, Some(changed)), &mut None, now).expect("an answer");
+            let ghost =
+                a.ghost.as_ref().map_or(0.0, |g| g.out.iter().filter(|v| !v.is_nan()).map(|v| f64::from(*v)).sum::<f64>());
+            let usual: f64 = a.usual.iter().enumerate().map(|(i, d)| i as f64 * f64::from(d.share)).sum();
+            println!(
+                "preview {channel}: {:.3} h, {:.4} d, measured {}, settled {:?}, changed {:?}, ghost {ghost:.3}, usual {usual:.6}, peak {}",
+                a.hours, a.days, a.measured, a.settled, a.changed, a.peak
+            );
+        }
+        let month = Coarse::load(&dir, 0, now - 31.0 * 86_400.0, now);
+        let seen = month.cells.iter().filter(|c| !c.is_empty()).count();
+        let sum: f64 = month.cells.iter().filter(|c| !c.average.1.is_nan()).map(|c| f64::from(c.average.1)).sum();
+        println!("month: {} cells, {seen} with a record, sum of the highest averages {sum:.2}", month.cells.len());
+        for f in checkup(&dir, &profile, &inventory, dies, now) {
+            println!(
+                "finding: {:?} {:?} | {} | {} | {:?}",
+                f.weight,
+                f.channel,
+                f.title,
+                f.text,
+                f.fix.map(|x| (x.label, x.effect))
+            );
+        }
+    }
+
+    /// Where the time of those jobs goes: the parts of one preview and one checkup, each alone.
+    #[test]
+    #[ignore = "a measurement, and it needs a recorded history"]
+    fn timing_inside_the_jobs() {
+        use std::time::Instant;
+        let folder = PathBuf::from(std::env::var_os("FAN_CURVES_TIMING").expect("FAN_CURVES_TIMING names the folder"));
+        let dir = folder.join("history");
+        let text = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap_or_default();
+        let mut profile: Profile = serde_json::from_str(&text("profile.json")).expect("profile.json");
+        profile.sanitize();
+        let inventory: Inventory = serde_json::from_str(&text("inventory.json")).expect("inventory.json");
+        let now = store::read(&dir, 0.0, f64::MAX / 2.0, |_| false).t.last().copied().expect("a history") + 1.0;
+        let runs: usize = std::env::var("FAN_CURVES_TIMING_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let time = |name: &str, job: &mut dyn FnMut()| {
+            let mut ms: Vec<f64> = (0..runs)
+                .map(|_| {
+                    let began = Instant::now();
+                    job();
+                    began.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!("{name:<52} median {:>9.2} ms   fastest {:>9.2} ms", ms[runs / 2], ms[0]);
+        };
+        let (from, to) = (now - PREVIEW_SECONDS, now + 60.0);
+        time("the week, no column (files, checksums, times)", &mut || drop(store::read(&dir, from, to, |_| false)));
+        time("the week, every column", &mut || drop(store::read(&dir, from, to, |_| true)));
+        for channel in 0..profile.channels.len() {
+            let ch = &profile.channels[channel];
+            let names = Recorded::columns(&profile, channel);
+            let want = |n: &str| n == col::CPU_CLOCK || n == col::GPU_CLOCK || names.iter().any(|w| w == n);
+            time(&format!("channel {channel}: the week, its {} columns", names.len() + 2), &mut || {
+                drop(store::read(&dir, from, to, want))
+            });
+            let s = store::read(&dir, from, to, want);
+            time(&format!("channel {channel}: fans and cooling (Recorded::read)"), &mut || {
+                drop(Recorded::read(&s, &profile, channel, &inventory.controls))
+            });
+            let (record, cooling) = Recorded::read(&s, &profile, channel, &inventory.controls).expect("a record");
+            time(&format!("channel {channel}: one run of the curve (whatif::replay)"), &mut || {
+                drop(whatif::replay(&record, &cooling, ch, &profile))
+            });
+            time(&format!("channel {channel}: a calmer version (whatif::calmer)"), &mut || {
+                drop(whatif::calmer(&record, &cooling, ch, &profile))
+            });
+            println!("channel {channel}: {} ticks, cooling {cooling:?}", s.len());
+        }
+    }
 }
