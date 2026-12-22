@@ -564,8 +564,7 @@ impl<'a> Ui<'a> {
     }
 
     pub fn start_editing(&mut self, key: impl Hash, text: &str) {
-        self.mem.editor =
-            Some(Editor { id: id(("edit", key)), text: text.into(), caret: text.chars().count(), all: true });
+        self.mem.editor = Some(Editor { id: id(("edit", key)), text: text.into(), caret: text.chars().count(), all: true });
         self.soon();
     }
 

@@ -61,13 +61,20 @@ fn the_preview_says_what_the_changed_curve_really_does() {
         points.insert(1, CurvePoint::new(to - 1.0, 0.0));
         (channel, to, p)
     };
-    let cases = [first_step(CPU, 62.0), first_step(CPU, 48.0), first_step(CASE, 70.0), first_step(CASE, 50.0), first_step(GPU, 44.0)];
+    let cases = [
+        first_step(CPU, 62.0),
+        first_step(CPU, 48.0),
+        first_step(CASE, 70.0),
+        first_step(CASE, 50.0),
+        first_step(GPU, 44.0),
+    ];
     let (record, real) = std::thread::scope(|s| {
         let days: Vec<_> = cases.iter().map(|(_, _, p)| s.spawn(|| live(p))).collect();
         (live(&settled), days.into_iter().map(|d| d.join().unwrap()).collect::<Vec<_>>())
     });
     for ((channel, to, changed), real) in cases.iter().zip(&real) {
-        let others: Vec<Vec<f32>> = record.iter().enumerate().filter(|(i, _)| i != channel).map(|(_, r)| r.share.clone()).collect();
+        let others: Vec<Vec<f32>> =
+            record.iter().enumerate().filter(|(i, _)| i != channel).map(|(_, r)| r.share.clone()).collect();
         let cooling = Cooling::fit(&record[*channel], &others);
         let run = |r: &Recorded| -> Stats { replay(r, &cooling, &changed.channels[*channel], changed).stats };
         let (said, is) = (run(&record[*channel]), run(&real[*channel]));

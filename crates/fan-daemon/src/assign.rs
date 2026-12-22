@@ -84,15 +84,20 @@ pub fn auto_assign<B: HardwareBackend>(profile: &mut Profile, hw: &B) -> bool {
             hw.controls().iter().filter(free).find(|c| contains(&c.name, "CPU")).map(|c| c.id.clone()).into_iter().collect()
         } else {
             let chassis = || {
-                hw.controls().iter().filter(free).filter(|c| {
-                    ["System", "Case", "Chassis", "CHA"].iter().any(|n| contains(&c.name, n))
-                })
+                hw.controls()
+                    .iter()
+                    .filter(free)
+                    .filter(|c| ["System", "Case", "Chassis", "CHA"].iter().any(|n| contains(&c.name, n)))
             };
             // Every case fan that turns now; an empty header stays with the
             // firmware.
             let turning: Vec<String> =
                 chassis().filter(|c| hw.read_control_rpm(&c.id).is_some_and(|r| r > 0.0)).map(|c| c.id.clone()).collect();
-            if turning.is_empty() { chassis().next().map(|c| c.id.clone()).into_iter().collect() } else { turning }
+            if turning.is_empty() {
+                chassis().next().map(|c| c.id.clone()).into_iter().collect()
+            } else {
+                turning
+            }
         };
         taken.extend(found.iter().cloned());
         ch.control_ids = found;
@@ -102,7 +107,9 @@ pub fn auto_assign<B: HardwareBackend>(profile: &mut Profile, hw: &B) -> bool {
     let gpu = find_sensor(hw, SensorRole::GpuDie, &["GPU Core", "GPU Hot Spot", "GPU"]);
     for ch in profile.channels.iter_mut().filter(|c| c.sensor_ids.is_empty()) {
         let cools = ch.heat_sources();
-        for id in [(cools.cpu, &cpu), (cools.gpu, &gpu)].into_iter().filter(|(wanted, _)| *wanted).filter_map(|(_, id)| id.clone()) {
+        for id in
+            [(cools.cpu, &cpu), (cools.gpu, &gpu)].into_iter().filter(|(wanted, _)| *wanted).filter_map(|(_, id)| id.clone())
+        {
             if !ch.sensor_ids.contains(&id) {
                 ch.sensor_ids.push(id);
             }
@@ -124,24 +131,37 @@ mod tests {
     impl GpuOnly {
         fn new() -> Self {
             Self {
-                sensors: vec![
-                    HwSensor::new("/nvidiagpu/0/temperature/0", "RTX 5080 core", SensorKind::Temp).with_role(SensorRole::GpuDie),
-                ],
-                controls: (0..2).map(|i| HwControl::new(format!("/nvidiagpu/0/control/{i}"), format!("GPU Fan #{i}"))).collect(),
+                sensors: vec![HwSensor::new("/nvidiagpu/0/temperature/0", "RTX 5080 core", SensorKind::Temp)
+                    .with_role(SensorRole::GpuDie)],
+                controls: (0..2)
+                    .map(|i| HwControl::new(format!("/nvidiagpu/0/control/{i}"), format!("GPU Fan #{i}")))
+                    .collect(),
             }
         }
     }
 
     impl HardwareBackend for GpuOnly {
-        fn description(&self) -> &str { "test" }
-        fn is_simulated(&self) -> bool { false }
-        fn sensors(&self) -> &[HwSensor] { &self.sensors }
-        fn controls(&self) -> &[HwControl] { &self.controls }
+        fn description(&self) -> &str {
+            "test"
+        }
+        fn is_simulated(&self) -> bool {
+            false
+        }
+        fn sensors(&self) -> &[HwSensor] {
+            &self.sensors
+        }
+        fn controls(&self) -> &[HwControl] {
+            &self.controls
+        }
         fn update(&mut self) {}
-        fn read_value(&self, _: &str) -> Option<f64> { Some(42.0) }
+        fn read_value(&self, _: &str) -> Option<f64> {
+            Some(42.0)
+        }
         fn set_control(&mut self, _: &str, _: f64) {}
         fn release_control(&mut self, _: &str) {}
-        fn read_control_rpm(&self, _: &str) -> Option<f64> { None }
+        fn read_control_rpm(&self, _: &str) -> Option<f64> {
+            None
+        }
     }
 
     #[test]

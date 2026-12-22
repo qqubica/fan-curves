@@ -24,7 +24,11 @@ const PANEL: f32 = 300.0;
 /// One size for each mode: every part has its place, and nothing reflows.
 pub fn size(developer: bool) -> (f32, f32) {
     let w = 2.0 * MARGIN + SIDEBAR + GAP + CENTER;
-    if developer { (w + GAP + PANEL, 868.0) } else { (w, 724.0) }
+    if developer {
+        (w + GAP + PANEL, 868.0)
+    } else {
+        (w, 724.0)
+    }
 }
 
 /// What the person asks of the window itself.
@@ -61,7 +65,12 @@ pub fn window(ui: &mut Ui, app: &mut App) -> Option<Ask> {
         channel::draw(ui, app, center.inset(16.0, 14.0));
     } else if let Link::Down { orphaned, .. } = app.link {
         let who = if orphaned { "Nobody drives the fans: they stay at their last speed." } else { "The BIOS has the fans." };
-        parts::empty(ui, center, "The daemon is not running", &format!("{who} The curves come back here as soon as the daemon runs."));
+        parts::empty(
+            ui,
+            center,
+            "The daemon is not running",
+            &format!("{who} The curves come back here as soon as the daemon runs."),
+        );
     }
     if app.developer {
         ui.card(r);
@@ -180,9 +189,19 @@ mod tests {
             reason_level: 10.0,
             reason_seconds: 4.0,
         };
-        let channels =
-            vec![channel("CPU cooler", OutputReason::StepDownHold), channel("Case fans", OutputReason::RampUp), channel("GPU fans", OutputReason::None)];
-        a.hear(News::Status(Box::new(Status { ok: true, tick: 1, time: NOW, applying: true, channels, ..Default::default() })));
+        let channels = vec![
+            channel("CPU cooler", OutputReason::StepDownHold),
+            channel("Case fans", OutputReason::RampUp),
+            channel("GPU fans", OutputReason::None),
+        ];
+        a.hear(News::Status(Box::new(Status {
+            ok: true,
+            tick: 1,
+            time: NOW,
+            applying: true,
+            channels,
+            ..Default::default()
+        })));
         let sensor = |id: &str, name: &str| SensorInfo {
             id: id.into(),
             name: name.into(),
@@ -352,8 +371,12 @@ mod tests {
             look(&mut a, &mut m, Input { wheel: -3.0, now: f64::from(i), ..at(pt(1180.0, 500.0)) });
         }
         let press = |a: &mut App, m: &mut Memory, word: &str| {
-            let r = look(a, m, Input { now: 99.0, ..Default::default() }).find(word).unwrap_or_else(|| panic!("no “{word}”"));
-            for input in [Input { pressed: true, ..at(pt(r.mid_x(), r.mid_y())) }, Input { released: true, ..at(pt(r.mid_x(), r.mid_y())) }] {
+            let r =
+                look(a, m, Input { now: 99.0, ..Default::default() }).find(word).unwrap_or_else(|| panic!("no “{word}”"));
+            for input in [
+                Input { pressed: true, ..at(pt(r.mid_x(), r.mid_y())) },
+                Input { released: true, ..at(pt(r.mid_x(), r.mid_y())) },
+            ] {
                 look(a, m, Input { now: 99.0, ..input });
             }
         };
@@ -437,7 +460,11 @@ mod tests {
         look(&mut a, &mut m, Input { released: true, now: 20.0, ..at(bar) });
         assert!(sent(&mut a).is_some_and(|p| p.channels[0].slew_up_percent_per_sec > 9.0) && a.draft.is_none());
         // The window is minimized under the hand: nothing half done stays.
-        look(&mut a, &mut m, Input { pressed: true, now: 21.0, ..at(where_is(&mut app(), &mut Memory::default(), "from 50° at 10%")) });
+        look(
+            &mut a,
+            &mut m,
+            Input { pressed: true, now: 21.0, ..at(where_is(&mut app(), &mut Memory::default(), "from 50° at 10%")) },
+        );
         look(&mut a, &mut m, Input { now: 21.0, ..at(pt(700.0, 200.0)) });
         assert!(a.draft.is_some());
         m.let_go();

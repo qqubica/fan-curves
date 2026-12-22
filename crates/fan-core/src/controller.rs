@@ -42,7 +42,11 @@ pub struct ChannelController {
 /// floor must not block a stop, gate the trial stops, or claim the MinFloor
 /// why-chip.
 pub fn safety_floor(ch: &ChannelConfig, app: &Profile) -> f64 {
-    if app.safety_floor_enabled { ch.min_percent } else { 0.0 }
+    if app.safety_floor_enabled {
+        ch.min_percent
+    } else {
+        0.0
+    }
 }
 
 impl ChannelController {
@@ -64,8 +68,7 @@ impl ChannelController {
     /// What the curve asked for on the last step, with the safety floor;
     /// None before the first reading.
     pub fn demand(&self, ch: &ChannelConfig, app: &Profile) -> Option<f64> {
-        (!self.filter.effective_temp.is_nan())
-            .then(|| safety_floor(ch, app).max(self.filter.target_level()))
+        (!self.filter.effective_temp.is_nan()).then(|| safety_floor(ch, app).max(self.filter.target_level()))
     }
 
     /// Give a fan that does not turn another push. True when start help is on

@@ -200,10 +200,7 @@ mod tests {
             t += 1.0;
         }
         let next = next_stop.expect("a later trial still happens");
-        assert!(
-            next >= resume + 60.0,
-            "trial at {next} ignored the 60 s backoff from {resume}"
-        );
+        assert!(next >= resume + 60.0, "trial at {next} ignored the 60 s backoff from {resume}");
     }
 
     #[test]

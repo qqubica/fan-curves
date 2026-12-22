@@ -193,9 +193,18 @@ const GOOD_RUN: Duration = Duration::from_secs(120);
 enum State {
     /// There is no NVIDIA driver on this PC.
     Absent,
-    Down { retry: Instant },
-    Starting { wire: Box<dyn Wire>, since: Instant },
-    Up { wire: Box<dyn Wire>, since: Instant, open_question: Option<(u64, Instant)> },
+    Down {
+        retry: Instant,
+    },
+    Starting {
+        wire: Box<dyn Wire>,
+        since: Instant,
+    },
+    Up {
+        wire: Box<dyn Wire>,
+        since: Instant,
+        open_question: Option<(u64, Instant)>,
+    },
 }
 
 type Spawner = Box<dyn Fn() -> io::Result<Box<dyn Wire>> + Send>;
@@ -309,7 +318,8 @@ impl GpuLink {
             || self.sensors.len() != sensors.len()
             || self.controls.len() != controls.len();
         self.name = Some(name);
-        self.sensors = sensors.into_iter().map(|s| HwSensor { id: s.id, name: s.name, kind: s.kind, role: s.role }).collect();
+        self.sensors =
+            sensors.into_iter().map(|s| HwSensor { id: s.id, name: s.name, kind: s.kind, role: s.role }).collect();
         self.controls = controls
             .into_iter()
             .map(|c| HwControl {
@@ -332,7 +342,8 @@ impl GpuLink {
     /// never follow a temperature that nobody measures any more.
     fn lost(&mut self, why: &str) {
         if self.failures == 0 || matches!(self.state, State::Up { .. }) {
-            let fans = if self.may_be_fixed { "the GPU fans can stay at their last speed" } else { "the driver has the GPU fans" };
+            let fans =
+                if self.may_be_fixed { "the GPU fans can stay at their last speed" } else { "the driver has the GPU fans" };
             self.notes.push((Kind::Fault, format!("the GPU helper stopped: {why}; {fans} until it runs again")));
         }
         let longest = if self.may_be_fixed { LONGEST_RETRY_WITH_FIXED_FANS } else { LONGEST_RETRY };
@@ -382,7 +393,8 @@ impl GpuLink {
                         self.may_be_fixed = answer.fans.values().any(|f| f.manual);
                     }
                     self.notes.extend(answer.notes.iter().map(|n| (Kind::Fault, n.clone())));
-                    let sees = self.sensors.iter().any(|s| s.role == SensorRole::GpuDie && answer.values.contains_key(&s.id));
+                    let sees =
+                        self.sensors.iter().any(|s| s.role == SensorRole::GpuDie && answer.values.contains_key(&s.id));
                     self.has_seen |= sees;
                     if sees || !self.has_seen {
                         self.blind_since = None;
@@ -464,7 +476,13 @@ impl GpuLink {
     pub fn truth(&self, id: &str) -> Option<ControlTruth> {
         let f = self.last.fans.get(id).filter(|_| self.fresh())?;
         let percent = f.percent.map(f64::from);
-        Some(ControlTruth { ours: f.manual, command: percent, driven: percent, overwritten: f.overwritten, ..Default::default() })
+        Some(ControlTruth {
+            ours: f.manual,
+            command: percent,
+            driven: percent,
+            overwritten: f.overwritten,
+            ..Default::default()
+        })
     }
 
     pub fn name(&self) -> Option<&str> {

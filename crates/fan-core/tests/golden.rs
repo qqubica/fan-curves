@@ -14,9 +14,7 @@ use fan_core::{CurvePoint, FanCurve, IdleKick, ResponseFilter, StopProbe};
 const EPS: f64 = 1e-9;
 
 fn parse(line: &str) -> Vec<Option<f64>> {
-    line.split(',')
-        .map(|c| if c.is_empty() { None } else { Some(c.parse::<f64>().expect(c)) })
-        .collect()
+    line.split(',').map(|c| if c.is_empty() { None } else { Some(c.parse::<f64>().expect(c)) }).collect()
 }
 
 fn close(a: f64, b: f64) -> bool {
@@ -26,16 +24,29 @@ fn close(a: f64, b: f64) -> bool {
 fn quiet_cpu() -> Vec<CurvePoint> {
     let p = CurvePoint::new;
     vec![
-        p(20.0, 0.0), p(50.0, 10.0), p(55.0, 20.0), p(62.0, 40.0), p(70.0, 50.0),
-        p(76.0, 65.0), p(84.0, 81.0), p(88.0, 90.0), p(92.0, 100.0),
+        p(20.0, 0.0),
+        p(50.0, 10.0),
+        p(55.0, 20.0),
+        p(62.0, 40.0),
+        p(70.0, 50.0),
+        p(76.0, 65.0),
+        p(84.0, 81.0),
+        p(88.0, 90.0),
+        p(92.0, 100.0),
     ]
 }
 
 fn quiet_case() -> Vec<CurvePoint> {
     let p = CurvePoint::new;
     vec![
-        p(20.0, 0.0), p(40.0, 5.0), p(42.0, 10.0), p(60.0, 20.0),
-        p(70.0, 40.0), p(75.0, 60.0), p(82.0, 82.0), p(86.0, 100.0),
+        p(20.0, 0.0),
+        p(40.0, 5.0),
+        p(42.0, 10.0),
+        p(60.0, 20.0),
+        p(70.0, 40.0),
+        p(75.0, 60.0),
+        p(82.0, 82.0),
+        p(86.0, 100.0),
     ]
 }
 
@@ -168,9 +179,7 @@ fn curve_eval_matches_reference() {
     for (i, line) in include_str!("golden/curve-eval.csv").lines().skip(1).enumerate() {
         let c = parse(line);
         let t = c[0].unwrap();
-        for (curve, col, name) in
-            [(&quiet, 1, "quiet"), (&perf, 2, "perf"), (&single, 3, "single"), (&empty, 4, "empty")]
-        {
+        for (curve, col, name) in [(&quiet, 1, "quiet"), (&perf, 2, "perf"), (&single, 3, "single"), (&empty, 4, "empty")] {
             let v = curve.evaluate(t);
             assert!(close(v, c[col].unwrap()), "curve row {i} {name}({t}) = {v} != {}", c[col].unwrap());
         }

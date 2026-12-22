@@ -403,8 +403,8 @@ impl Profile {
             std::io::ErrorKind::InvalidData => ReadError::Damaged(e.to_string()),
             _ => ReadError::Locked(e.to_string()),
         })?;
-        let mut p: Profile = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|e| ReadError::Damaged(e.to_string()))?;
+        let mut p: Profile =
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| ReadError::Damaged(e.to_string()))?;
         if p.channels.is_empty() {
             return Err(ReadError::Damaged("it has no channels".into()));
         }
@@ -488,10 +488,18 @@ impl Profile {
     /// The same, with the names that people know sensors and fans by.
     pub fn changes_in_words(&self, old: &Profile, name: &dyn Fn(&str) -> String) -> Vec<String> {
         let list = |ids: &[String]| {
-            if ids.is_empty() { "none".into() } else { ids.iter().map(|i| name(i)).collect::<Vec<_>>().join(", ") }
+            if ids.is_empty() {
+                "none".into()
+            } else {
+                ids.iter().map(|i| name(i)).collect::<Vec<_>>().join(", ")
+            }
         };
         fn n(v: f64) -> String {
-            if (v - v.round()).abs() < 0.05 { format!("{v:.0}") } else { format!("{v:.1}") }
+            if (v - v.round()).abs() < 0.05 {
+                format!("{v:.0}")
+            } else {
+                format!("{v:.1}")
+            }
         }
         fn curve(points: &[CurvePoint]) -> String {
             points.iter().map(|p| format!("{}°:{}%", n(p.temp_c), n(p.percent))).collect::<Vec<_>>().join(" ")

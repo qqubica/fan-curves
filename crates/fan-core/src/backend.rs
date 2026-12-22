@@ -115,32 +115,44 @@ pub trait HardwareBackend {
 
     /// Whether the device holds the last committed request. Backends without
     /// an acknowledgement mechanism report success.
-    fn control_write_succeeded(&self, _control_id: &str) -> bool { true }
+    fn control_write_succeeded(&self, _control_id: &str) -> bool {
+        true
+    }
 
     /// Fan RPM sensor associated with a control, if the backend knows it.
     fn read_control_rpm(&self, control_id: &str) -> Option<f64>;
 
     /// The device's own view of a control, when it can be read back.
-    fn control_truth(&self, _control_id: &str) -> Option<ControlTruth> { None }
+    fn control_truth(&self, _control_id: &str) -> Option<ControlTruth> {
+        None
+    }
 
     /// The machine woke from sleep: the device may have lost its set-up.
     fn after_resume(&mut self) {}
 
     /// What is worth a line in the journal since the last call.
-    fn take_notes(&mut self) -> Vec<(Kind, String)> { Vec::new() }
+    fn take_notes(&mut self) -> Vec<(Kind, String)> {
+        Vec::new()
+    }
 
     /// The program ends. Called after the last release: wait until the device
     /// has everything back, for this long at most. Returns the names of what
     /// is still at our last speed then.
-    fn end(&mut self, _patience: Duration) -> Vec<String> { Vec::new() }
+    fn end(&mut self, _patience: Duration) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Effective CPU clock in GHz at the last update: the average over all
     /// cores of the speed they really run at, boost included (what Task
     /// Manager shows as "Speed"). Shown in the history strip only: a clock is
     /// never a sensor, so no channel can be driven by it.
-    fn cpu_clock_ghz(&self) -> Option<f64> { None }
+    fn cpu_clock_ghz(&self) -> Option<f64> {
+        None
+    }
 
     /// GPU graphics clock in GHz at the last update (the fastest GPU when
     /// there are several). History strip only.
-    fn gpu_clock_ghz(&self) -> Option<f64> { None }
+    fn gpu_clock_ghz(&self) -> Option<f64> {
+        None
+    }
 }

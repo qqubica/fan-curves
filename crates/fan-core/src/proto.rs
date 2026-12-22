@@ -38,10 +38,14 @@ pub enum Request {
     /// Forget the recorded history.
     ClearHistory,
     /// Apply edited settings in place and save them.
-    UpdateProfile { profile: Box<Profile> },
+    UpdateProfile {
+        profile: Box<Profile>,
+    },
     /// Adopt a preset's tuning ("quiet" or "performance"); the assignments
     /// stay.
-    Preset { name: String },
+    Preset {
+        name: String,
+    },
     Apply,
     Pause,
     /// Hold the fans at one speed (1 to 100); null turns it off.
@@ -51,12 +55,18 @@ pub enum Request {
         #[serde(default)]
         until: FixedUntil,
     },
-    SetFansStopped { enabled: bool },
+    SetFansStopped {
+        enabled: bool,
+    },
     /// Decided under the engine lock, so two quick clicks are two changes.
     ToggleFansStopped,
     /// Run one fan at full speed for a few seconds.
-    Identify { control: String },
-    SetAutostart { enabled: bool },
+    Identify {
+        control: String,
+    },
+    SetAutostart {
+        enabled: bool,
+    },
     Shutdown,
 }
 

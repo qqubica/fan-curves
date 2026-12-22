@@ -7,12 +7,20 @@ use crate::theme::*;
 use crate::ui::{id, Cursor, Ui};
 
 pub fn degrees(v: f64) -> String {
-    if v.is_nan() { "–".into() } else { format!("{v:.1}°") }
+    if v.is_nan() {
+        "–".into()
+    } else {
+        format!("{v:.1}°")
+    }
 }
 
 /// Whole numbers without a decimal, others with one.
 pub fn number(v: f64) -> String {
-    if (v - v.round()).abs() < 0.05 { format!("{v:.0}") } else { format!("{v:.1}") }
+    if (v - v.round()).abs() < 0.05 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
 }
 
 /// "Board thermistor 0 (“CPU” in other tools)" → the name, and what other
@@ -46,7 +54,8 @@ pub fn fan(ui: &mut Ui, c: Point, radius: f32, turn: f32, ink: Color) {
         let at = |r: f32, a: f32| pt(c.x + radius * r * a.cos(), c.y + radius * r * a.sin());
         let steps = 8;
         let part = |i: i32| i as f32 / steps as f32;
-        let mut shape: Vec<Point> = (0..=steps).map(|i| at(0.30 + 0.70 * part(i), base - 0.95 * part(i).powf(0.8))).collect();
+        let mut shape: Vec<Point> =
+            (0..=steps).map(|i| at(0.30 + 0.70 * part(i), base - 0.95 * part(i).powf(0.8))).collect();
         shape.extend((0..=steps).map(|i| at(1.0, base - 0.95 + 1.02 * part(i))));
         shape.extend((0..=steps).rev().map(|i| at(0.30 + 0.70 * part(i), base + 0.62 - 0.55 * part(i))));
         ui.p.polygon(&shape, Fill::Flat(ink));

@@ -17,11 +17,22 @@ use crate::history::{Coarse, History};
 
 pub enum Job {
     /// The last day of every channel, after a connection.
-    Day { dir: PathBuf, recent: Recent },
+    Day {
+        dir: PathBuf,
+        recent: Recent,
+    },
     /// The last month of one channel.
-    Month { dir: PathBuf, channel: usize },
+    Month {
+        dir: PathBuf,
+        channel: usize,
+    },
     Preview(Box<Question>),
-    Checkup { dir: PathBuf, profile: Box<Profile>, inventory: Box<Inventory>, dies: DieTemps },
+    Checkup {
+        dir: PathBuf,
+        profile: Box<Profile>,
+        inventory: Box<Inventory>,
+        dies: DieTemps,
+    },
 }
 
 /// "What would the last week have been with these settings?"
@@ -94,9 +105,8 @@ impl Worker {
             loop {
                 let job = {
                     let (desk, bell) = &*desk;
-                    let empty = |d: &mut Desk| {
-                        d.day.is_none() && d.month.is_none() && d.preview.is_none() && d.checkup.is_none()
-                    };
+                    let empty =
+                        |d: &mut Desk| d.day.is_none() && d.month.is_none() && d.preview.is_none() && d.checkup.is_none();
                     let mut d = bell.wait_while(desk.lock().unwrap(), empty).unwrap();
                     d.day.take().or_else(|| d.preview.take()).or_else(|| d.month.take()).or_else(|| d.checkup.take())
                 };
@@ -131,17 +141,13 @@ fn work(job: Job, memory: &mut Option<Week>) -> Option<News> {
         Job::Day { dir, recent } => News::Day(History::load(&dir, &recent, now)),
         Job::Month { dir, channel } => News::Month(Coarse::load(&dir, channel, now - 31.0 * 86_400.0, now)),
         Job::Preview(q) => News::Preview(answer(&q, memory, now)?),
-        Job::Checkup { dir, profile, inventory, dies } => {
-            News::Checkup(checkup(&dir, &profile, &inventory, dies, now))
-        }
+        Job::Checkup { dir, profile, inventory, dies } => News::Checkup(checkup(&dir, &profile, &inventory, dies, now)),
     })
 }
 
 pub fn checkup(dir: &Path, profile: &Profile, inventory: &Inventory, dies: DieTemps, now: f64) -> Vec<Finding> {
     let facts = Facts { profile, sensors: &inventory.sensors, controls: &inventory.controls, dies };
-    insight::checkup(&facts, &|names| {
-        store::read(dir, now - PREVIEW_SECONDS, now + 60.0, |n| names.iter().any(|w| w == n))
-    })
+    insight::checkup(&facts, &|names| store::read(dir, now - PREVIEW_SECONDS, now + 60.0, |n| names.iter().any(|w| w == n)))
 }
 
 /// The recorded week of one channel, and the run of its settled settings.

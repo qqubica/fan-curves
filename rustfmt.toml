@@ -1,0 +1,3 @@
+# The style that the code has: long lines where they read well.
+max_width = 125
+use_small_heuristics = "Max"

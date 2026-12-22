@@ -179,7 +179,13 @@ impl HardwareBackend for SimulatedBackend {
             + if load { 125.0 } else { 0.0 }
             + if game { 42.0 } else { 0.0 }
             + (self.rng.next_f64() - 0.5) * 6.0;
-        let gpu_goal = if game { 0.9 } else if spike { 0.12 } else { 0.03 };
+        let gpu_goal = if game {
+            0.9
+        } else if spike {
+            0.12
+        } else {
+            0.03
+        };
         self.gpu_load += (gpu_goal - self.gpu_load) * 0.25;
 
         // Fans first: the air is what the duty of the last tick made of them.
@@ -200,8 +206,7 @@ impl HardwareBackend for SimulatedBackend {
                 f.rpm = 0.0;
             }
         }
-        let (f_cpu, f_case, f_gpu) =
-            (self.mean_duty(Place::Cpu), self.mean_duty(Place::Case), self.mean_duty(Place::Gpu));
+        let (f_cpu, f_case, f_gpu) = (self.mean_duty(Place::Cpu), self.mean_duty(Place::Case), self.mean_duty(Place::Gpu));
 
         // Plant: sink mass ≈ 420 J/°C behind a fan-dependent resistance; case airflow
         // lowers the intake baseline a little. The die reads ~0.055 °C/W above the sink

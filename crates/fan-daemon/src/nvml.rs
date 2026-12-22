@@ -256,10 +256,20 @@ impl Nvml {
             let info = |id: String, name: String, kind, role| SensorInfo { id, name, kind, role, value: None };
             out.extend(gpu.temperatures.iter().map(|t| {
                 let role = if t.id == CORE.id { SensorRole::GpuDie } else { SensorRole::Other };
-                info(format!("/nvidiagpu/{i}/temperature/{}", t.id), format!("{} {}", gpu.name, t.label), SensorKind::Temp, role)
+                info(
+                    format!("/nvidiagpu/{i}/temperature/{}", t.id),
+                    format!("{} {}", gpu.name, t.label),
+                    SensorKind::Temp,
+                    role,
+                )
             }));
             out.extend((0..gpu.fans.len()).map(|f| {
-                info(format!("/nvidiagpu/{i}/fan/{f}"), format!("{} fan {}", gpu.name, f + 1), SensorKind::Rpm, SensorRole::Other)
+                info(
+                    format!("/nvidiagpu/{i}/fan/{f}"),
+                    format!("{} fan {}", gpu.name, f + 1),
+                    SensorKind::Rpm,
+                    SensorRole::Other,
+                )
             }));
         }
         out
@@ -361,7 +371,10 @@ impl Nvml {
             self.gpus[gpu].fans[fan].manual = Some(percent);
             self.gpus[gpu].fans[fan].refused_until = None;
         } else {
-            self.notes.push(format!("GPU fan {}: the driver refuses {percent}% (NVML code {code}); it has the fan for a minute", fan + 1));
+            self.notes.push(format!(
+                "GPU fan {}: the driver refuses {percent}% (NVML code {code}); it has the fan for a minute",
+                fan + 1
+            ));
             self.gpus[gpu].fans[fan].refused_until = Some(now + RETRY);
             self.gpus[gpu].fans[fan].manual = None;
             // The driver may have changed the mode before it failed.
@@ -418,7 +431,12 @@ impl Nvml {
                 let fan = &self.gpus[i].fans[f];
                 out.fans.insert(
                     control_id(i, f),
-                    FanState { manual: fan.manual.is_some(), percent: fan.manual, driver_says_manual: policy, overwritten: fan.overwritten },
+                    FanState {
+                        manual: fan.manual.is_some(),
+                        percent: fan.manual,
+                        driver_says_manual: policy,
+                        overwritten: fan.overwritten,
+                    },
                 );
             }
         }

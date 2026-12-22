@@ -127,14 +127,29 @@ fn stats(ui: &mut Ui, app: &App, mut r: Rect) {
         return;
     };
     if a.hours < 1.0 {
-        ui.p.paragraph(r.inset(0.0, 8.0), "What these settings would have done in the last days shows here once an hour is recorded.", TEXT, QUIET);
+        ui.p.paragraph(
+            r.inset(0.0, 8.0),
+            "What these settings would have done in the last days shows here once an hour is recorded.",
+            TEXT,
+            QUIET,
+        );
         return;
     }
-    let title = if a.days >= 1.5 { format!("Last {} days", number(a.days.round())) } else { format!("Last {} hours", number(a.hours.round())) };
+    let title = if a.days >= 1.5 {
+        format!("Last {} days", number(a.days.round()))
+    } else {
+        format!("Last {} hours", number(a.hours.round()))
+    };
     let mut head = r.take_left(128.0);
     let settled = app.compared_with().is_none() || a.changed.is_none();
     ui.p.text(head.take_top(22.0), &title, NAME, STRONG, Align::Left);
-    ui.p.text(head.take_top(20.0), if settled { "with these settings" } else { "before and with it" }, SMALL, QUIET, Align::Left);
+    ui.p.text(
+        head.take_top(20.0),
+        if settled { "with these settings" } else { "before and with it" },
+        SMALL,
+        QUIET,
+        Align::Left,
+    );
     let changed = a.changed.filter(|_| !settled);
 
     type Read = fn(&Stats) -> f64;

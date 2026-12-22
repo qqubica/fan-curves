@@ -51,8 +51,12 @@ struct State {
 // The handle is used on the window's thread only.
 unsafe impl Send for State {}
 
-static STATE: Mutex<State> =
-    Mutex::new(State { shown: Shown { mood: Mood::Off, tip: String::new(), up: false, applying: false, stopped: false, full_speed: false }, say: Vec::new(), icon: std::ptr::null_mut(), drawn: None });
+static STATE: Mutex<State> = Mutex::new(State {
+    shown: Shown { mood: Mood::Off, tip: String::new(), up: false, applying: false, stopped: false, full_speed: false },
+    say: Vec::new(),
+    icon: std::ptr::null_mut(),
+    drawn: None,
+});
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -95,7 +99,8 @@ pub fn run() {
         // good.
         let title = w!("Fan Curves");
         let none = std::ptr::null_mut();
-        let hwnd = CreateWindowExW(0, class.as_ptr(), title, WS_OVERLAPPED, 0, 0, 0, 0, none, none, instance, std::ptr::null());
+        let hwnd =
+            CreateWindowExW(0, class.as_ptr(), title, WS_OVERLAPPED, 0, 0, 0, 0, none, none, instance, std::ptr::null());
         if hwnd.is_null() {
             return;
         }

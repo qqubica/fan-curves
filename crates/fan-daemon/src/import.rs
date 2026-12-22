@@ -73,7 +73,8 @@ impl Row {
         if f.len() < 12 {
             return None;
         }
-        let t = clock::unix(number(0..4)?.into(), small(5..7)?, small(8..10)?, small(11..13)?, small(14..16)?, small(17..19)?);
+        let t =
+            clock::unix(number(0..4)?.into(), small(5..7)?, small(8..10)?, small(11..13)?, small(14..16)?, small(17..19)?);
         Some(Self {
             t: t as f64,
             channel: profile.channels.iter().position(|c| c.name.replace(',', " ") == f[1])?,
@@ -135,7 +136,8 @@ mod tests {
         p.channels[0].sensor_ids = vec!["tctl".into()];
         p.channels[1].sensor_ids = vec!["tctl".into(), "gpu".into()];
         p.channels[1].control_ids = vec!["f1".into(), "f2".into()];
-        let log = "\u{feff}time,channel,applied,out_pct,target_pct,reason,reason_level,reason_s,raw_c,avg_c,rpm,rpm_per_header\n\
+        let log =
+            "\u{feff}time,channel,applied,out_pct,target_pct,reason,reason_level,reason_s,raw_c,avg_c,rpm,rpm_per_header\n\
             2026-12-15 06:43:47,CPU cooler,1,20,20,None,0,0,51.5,50.2,337,337\n\
             2026-12-15 06:43:47,Case fans,1,0,20,RampUp,0,0,51.5,48.0,0,0|311\n\
             2026-12-15 06:43:48,CPU cooler,1,21.5,40,RampUp,0,0,95.0,55.2,338,338\n\

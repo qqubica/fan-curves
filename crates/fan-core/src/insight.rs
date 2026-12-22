@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use crate::backend::SensorRole;
 use crate::curve::FanCurve;
-use crate::journal::minutes;
 use crate::engine::DieTemps;
 use crate::health::is_clear;
+use crate::journal::minutes;
 use crate::profile::{ChannelConfig, Profile};
 use crate::proto::{ControlInfo, SensorInfo};
 use crate::store::{col, Series};
@@ -214,7 +214,11 @@ impl<'a> Channel<'a> {
             }
         };
         let step = if moves { format!(", first step from {:.0}° to {:.0}°", c.from_c, c.to_c) } else { String::new() };
-        let what = if c.calm_stops { format!("Turn calm stops on{step}") } else { format!("Move the first step to {:.0}°", c.to_c) };
+        let what = if c.calm_stops {
+            format!("Turn calm stops on{step}")
+        } else {
+            format!("Move the first step to {:.0}°", c.to_c)
+        };
         Some(self.found(
             Weight::Advice,
             format!("{} start {:.0} times a day", self.ch.name, c.now.starts_per_day()),
@@ -335,8 +339,7 @@ impl<'a> Channel<'a> {
 
     /// At 0 % a GPU's own driver has the fans, and it takes its time.
     fn driver_keeps_on(&self) -> Option<Finding> {
-        let automatic =
-            self.facts.controls.iter().any(|c| c.zero_is_automatic && self.ch.control_ids.contains(&c.id));
+        let automatic = self.facts.controls.iter().any(|c| c.zero_is_automatic && self.ch.control_ids.contains(&c.id));
         let (out, rpm) = (self.duty.as_ref()?, self.record.column(&col::rpm(&self.ch.control_ids[0]))?);
         let (mut stopped, mut turning, mut since) = (0u32, 0u32, None);
         for ((t, out), rpm) in self.record.t.iter().zip(out).zip(rpm) {
@@ -403,7 +406,11 @@ impl Starts {
         let mut i = 0;
         while i < t.len() {
             if !should_turn(i) {
-                if rpm[i] == 0.0 { standing.get_or_insert(t[i]); } else { standing = None }
+                if rpm[i] == 0.0 {
+                    standing.get_or_insert(t[i]);
+                } else {
+                    standing = None
+                }
                 i += 1;
                 continue;
             }
@@ -487,11 +494,18 @@ fn nobody_drives(facts: &Facts) -> Option<Finding> {
     (!free.is_empty()).then(|| Finding {
         weight: Weight::Note,
         channel: None,
-        title: if free.len() == 1 { "One fan is in no channel".into() } else { format!("{} fans are in no channel", free.len()) },
+        title: if free.len() == 1 {
+            "One fan is in no channel".into()
+        } else {
+            format!("{} fans are in no channel", free.len())
+        },
         text: if free.len() == 1 {
             format!("{} turns as the BIOS or its driver says. That is right for a pump; a fan can join a channel.", free[0])
         } else {
-            format!("{} turn as the BIOS or their driver says. That is right for a pump; a fan can join a channel.", free.join(", "))
+            format!(
+                "{} turn as the BIOS or their driver says. That is right for a pump; a fan can join a channel.",
+                free.join(", ")
+            )
         },
         fix: None,
     })
@@ -562,7 +576,14 @@ mod tests {
         let p = cooler();
         let s = record(|i| {
             let die = if i % 10_000 < 600 { 95.0 } else { 50.0 };
-            vec![("t|die", die), ("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", 20.0), ("r|fan1", 340.0), ("r|fan2", 340.0)]
+            vec![
+                ("t|die", die),
+                ("ch|0|raw", 43.0),
+                ("ch|0|avg", 43.0),
+                ("ch|0|out", 20.0),
+                ("r|fan1", 340.0),
+                ("r|fan2", 340.0),
+            ]
         });
         let all = run(&p, &s);
         let f = &all[0];
@@ -616,9 +637,29 @@ mod tests {
         // starts every fan.
         let short = record(|i| {
             let (n, at) = (i / 1000, i % 1000);
-            let out = if at < 500 { 0.0 } else if at < 530 { 20.0 } else { 40.0 };
-            let rpm = |works: bool| if at > 531 { 1100.0 } else if at > 503 && works { 620.0 } else { 0.0 };
-            vec![("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", out), ("r|fan1", rpm(n % 3 != 0)), ("r|fan2", rpm(true))]
+            let out = if at < 500 {
+                0.0
+            } else if at < 530 {
+                20.0
+            } else {
+                40.0
+            };
+            let rpm = |works: bool| {
+                if at > 531 {
+                    1100.0
+                } else if at > 503 && works {
+                    620.0
+                } else {
+                    0.0
+                }
+            };
+            vec![
+                ("ch|0|raw", 43.0),
+                ("ch|0|avg", 43.0),
+                ("ch|0|out", out),
+                ("r|fan1", rpm(n % 3 != 0)),
+                ("r|fan2", rpm(true)),
+            ]
         });
         assert!(run(&p, &short).iter().any(|f| f.text.contains("34 of 100 starts")));
         let f = all.iter().find(|f| f.title == "Left fan does not always start").expect("by the name that the user gave");
@@ -629,13 +670,26 @@ mod tests {
             let on = i % 1000 >= 500;
             let rpm = if on && (i / 1000) % 3 != 0 { 620.0 } else { 0.0 };
             let out = if on { 20.0 } else { 0.0 };
-            vec![("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", out), ("ch|0|on", 0.0), ("r|fan1", rpm), ("r|fan2", 340.0)]
+            vec![
+                ("ch|0|raw", 43.0),
+                ("ch|0|avg", 43.0),
+                ("ch|0|out", out),
+                ("ch|0|on", 0.0),
+                ("r|fan1", rpm),
+                ("r|fan2", 340.0),
+            ]
         });
         assert!(run(&p, &not_ours).iter().all(|f| !f.title.contains("not always start")));
         // A fan that never shows a speed at 20 % is only too slow to see.
         let slow = record(|i| {
             let on = i % 1000 >= 500;
-            vec![("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", if on { 20.0 } else { 0.0 }), ("r|fan1", 0.0), ("r|fan2", 0.0)]
+            vec![
+                ("ch|0|raw", 43.0),
+                ("ch|0|avg", 43.0),
+                ("ch|0|out", if on { 20.0 } else { 0.0 }),
+                ("r|fan1", 0.0),
+                ("r|fan2", 0.0),
+            ]
         });
         assert!(run(&p, &slow).iter().all(|f| !f.title.contains("not always start")));
         // Nor is one that turns at 306 now and at 285 another time, which
@@ -643,7 +697,13 @@ mod tests {
         let near = record(|i| {
             let on = i % 1000 >= 500;
             let speed = if on && (i / 1000) % 3 != 0 { 306.0 } else { 0.0 };
-            vec![("ch|0|raw", 43.0), ("ch|0|avg", 43.0), ("ch|0|out", if on { 20.0 } else { 0.0 }), ("r|fan1", speed), ("r|fan2", 340.0)]
+            vec![
+                ("ch|0|raw", 43.0),
+                ("ch|0|avg", 43.0),
+                ("ch|0|out", if on { 20.0 } else { 0.0 }),
+                ("r|fan1", speed),
+                ("r|fan2", 340.0),
+            ]
         });
         assert!(run(&p, &near).iter().all(|f| !f.title.contains("not always start")));
     }
@@ -654,7 +714,14 @@ mod tests {
         p.channels[0].sensor_ids = vec!["die".into()];
         p.channels[0].points[2].temp_c = 48.0;
         let s = record(|_| {
-            vec![("t|die", 45.0), ("ch|0|raw", 45.0), ("ch|0|avg", 45.0), ("ch|0|out", 20.0), ("r|fan1", 340.0), ("r|fan2", 340.0)]
+            vec![
+                ("t|die", 45.0),
+                ("ch|0|raw", 45.0),
+                ("ch|0|avg", 45.0),
+                ("ch|0|out", 20.0),
+                ("r|fan1", 340.0),
+                ("r|fan2", 340.0),
+            ]
         });
         let all = run(&p, &s);
         assert!(all.is_empty(), "{all:?}");

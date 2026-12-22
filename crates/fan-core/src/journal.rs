@@ -136,11 +136,8 @@ impl Journal {
 
 /// Every entry between two moments, oldest first.
 pub fn read(dir: &Path, from: f64, to: f64) -> Vec<Event> {
-    let mut out: Vec<Event> = [OLD_FILE, FILE]
-        .iter()
-        .flat_map(|f| tail(&dir.join(f), u64::MAX))
-        .filter(|e| e.t >= from && e.t <= to)
-        .collect();
+    let mut out: Vec<Event> =
+        [OLD_FILE, FILE].iter().flat_map(|f| tail(&dir.join(f), u64::MAX)).filter(|e| e.t >= from && e.t <= to).collect();
     out.sort_by(|a, b| a.t.total_cmp(&b.t));
     out
 }
@@ -202,7 +199,11 @@ pub fn changes(t: f64, before: Option<&ChannelStatus>, now: &ChannelStatus) -> V
     }
     let event = |kind, text: String| Event { t, kind, channel: Some(now.name.clone()), text };
     let average = |verb: &str| {
-        if now.effective_temp.is_nan() { String::new() } else { format!(": the average {verb} {:.1}°", now.effective_temp) }
+        if now.effective_temp.is_nan() {
+            String::new()
+        } else {
+            format!(": the average {verb} {:.1}°", now.effective_temp)
+        }
     };
     let on = |s: &ChannelStatus| s.output_percent > 0.01;
     let mut out = Vec::new();
@@ -281,8 +282,14 @@ mod tests {
         let off = status(0.0, 0.0, R::None);
         assert_eq!(texts(&off, &status(8.0, 20.0, R::RampUp)), ["started, going to 20%: the average reached 52.0°"]);
         assert_eq!(texts(&status(8.0, 0.0, R::RampDown), &off), ["stopped: the average fell to 52.0°"]);
-        assert_eq!(texts(&status(20.0, 20.0, R::None), &status(28.0, 40.0, R::RampUp)), ["20% → 40%: the average reached 52.0°"]);
-        assert_eq!(texts(&status(20.0, 20.0, R::None), &status(0.0, 20.0, R::StopProbe)), ["trial stop: the temperature is steady"]);
+        assert_eq!(
+            texts(&status(20.0, 20.0, R::None), &status(28.0, 40.0, R::RampUp)),
+            ["20% → 40%: the average reached 52.0°"]
+        );
+        assert_eq!(
+            texts(&status(20.0, 20.0, R::None), &status(0.0, 20.0, R::StopProbe)),
+            ["trial stop: the temperature is steady"]
+        );
         assert!(texts(&status(20.0, 20.0, R::None), &status(20.0, 20.0, R::StepDownHold)).is_empty());
         assert!(texts(&status(20.0, 20.0, R::None), &status(60.0, 60.0, R::FixedSpeed)).is_empty());
         // Paused: the curve would have started the fan, and nobody did.
@@ -322,6 +329,9 @@ mod tests {
 
     #[test]
     fn durations_read_naturally() {
-        assert_eq!([12.0, 89.0, 90.0, 540.0, 3600.0, 3900.0].map(minutes), ["12 s", "89 s", "2 min", "9 min", "1 h", "1 h 5 min"]);
+        assert_eq!(
+            [12.0, 89.0, 90.0, 540.0, 3600.0, 3900.0].map(minutes),
+            ["12 s", "89 s", "2 min", "9 min", "1 h", "1 h 5 min"]
+        );
     }
 }

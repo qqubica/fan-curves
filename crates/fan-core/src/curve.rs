@@ -46,11 +46,7 @@ impl FanCurve {
         }
         // Clamp temperature between neighbours so the curve stays a function of temp.
         let min_t = if index > 0 { self.points[index - 1].temp_c + 1.0 } else { AXIS_MIN };
-        let max_t = if index < self.points.len() - 1 {
-            self.points[index + 1].temp_c - 1.0
-        } else {
-            AXIS_MAX
-        };
+        let max_t = if index < self.points.len() - 1 { self.points[index + 1].temp_c - 1.0 } else { AXIS_MAX };
         self.points[index] = CurvePoint::new(temp_c.clamp(min_t, max_t), percent.clamp(0.0, 100.0));
     }
 

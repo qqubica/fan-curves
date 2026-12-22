@@ -78,15 +78,7 @@ pub struct Recorder {
 impl Recorder {
     pub fn open(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
-        Self {
-            dir,
-            start: 0.0,
-            times: Vec::new(),
-            columns: Vec::new(),
-            on_disk: true,
-            checked: None,
-            trouble: None,
-        }
+        Self { dir, start: 0.0, times: Vec::new(), columns: Vec::new(), on_disk: true, checked: None, trouble: None }
     }
 
     pub fn dir(&self) -> &Path {
@@ -526,9 +518,7 @@ const TOKEN_NONE: u64 = 2;
 
 fn quantize(v: Option<f64>, scale: i32) -> i32 {
     match v {
-        Some(v) if v.is_finite() => {
-            (v * f64::from(scale)).round().clamp(f64::from(NONE + 1), f64::from(i32::MAX)) as i32
-        }
+        Some(v) if v.is_finite() => (v * f64::from(scale)).round().clamp(f64::from(NONE + 1), f64::from(i32::MAX)) as i32,
         _ => NONE,
     }
 }

@@ -124,9 +124,9 @@ fn numbers(ui: &mut Ui, app: &App, r: &mut Rect) {
     ui.p.text(below.take_left(w + 18.0), &what, SMALL, QUIET, Align::Left);
     let driven = !app.ready() || app.state().is_some_and(|s| s.applied);
     let automatic = app.status.applying
-        && app.config().is_some_and(|ch| {
-            app.inventory.controls.iter().any(|c| c.zero_is_automatic && ch.control_ids.contains(&c.id))
-        });
+        && app
+            .config()
+            .is_some_and(|ch| app.inventory.controls.iter().any(|c| c.zero_is_automatic && ch.control_ids.contains(&c.id)));
     let what = match (driven, automatic) {
         (true, _) => "fan speed",
         // A GPU at 0 %.
@@ -171,7 +171,9 @@ fn state(ui: &mut Ui, app: &App, r: Rect) {
         Link::Up if !s.applying => ("Paused: the BIOS has the fans".into(), false),
         Link::Up if s.heat_guard.cpu => ("Heat guard: the CPU stays hot".into(), true),
         Link::Up if s.heat_guard.gpu => ("Heat guard: the GPU stays hot".into(), true),
-        Link::Up if app.state().is_some_and(|s| s.raw_temp.is_none()) => ("No temperature: the BIOS has these fans".into(), false),
+        Link::Up if app.state().is_some_and(|s| s.raw_temp.is_none()) => {
+            ("No temperature: the BIOS has these fans".into(), false)
+        }
         Link::Up => ("The curves drive the fans".into(), true),
     };
     let c = pt(r.x + 5.0, r.mid_y());

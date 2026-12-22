@@ -123,7 +123,10 @@ fn usual(ui: &mut Ui, app: &App, plot: Plot) {
     if let Some((temp, share, bar)) = told {
         let days = a.days.round().max(1.0);
         let share = if share < 0.01 { "less than 1%".into() } else { format!("{:.0}%", share * 100.0) };
-        let tip = format!("The average was at {temp}° for {share} of the last {}.", if days < 2.0 { "day".into() } else { format!("{days:.0} days") });
+        let tip = format!(
+            "The average was at {temp}° for {share} of the last {}.",
+            if days < 2.0 { "day".into() } else { format!("{days:.0} days") }
+        );
         ui.tip(id(("usual", temp)), bar, &tip);
     }
 }
@@ -159,7 +162,11 @@ fn line(ui: &mut Ui, app: &App, plot: Plot, ch: &ChannelConfig, peak: Option<f32
     let real = |t: f64| {
         let level = curve.evaluate(t);
         let level = if level < snap { 0.0 } else { level }.max(floor);
-        if level > 0.0 { level.max(least) } else { 0.0 }
+        if level > 0.0 {
+            level.max(least)
+        } else {
+            0.0
+        }
     };
     let drawn = staircase(plot, |t| curve.evaluate(t), curve.points());
     let truth = staircase(plot, real, curve.points());
@@ -381,7 +388,9 @@ fn why_text(s: &fan_core::ChannelStatus, app: &App) -> Option<String> {
     let ch = app.config()?;
     let out = s.output_percent;
     Some(match s.reason {
-        OutputReason::RampUp => format!("Ramping up to {:.0}%, {}% a second", s.target_percent, number(ch.slew_up_percent_per_sec)),
+        OutputReason::RampUp => {
+            format!("Ramping up to {:.0}%, {}% a second", s.target_percent, number(ch.slew_up_percent_per_sec))
+        }
         OutputReason::RampDown => {
             format!("Ramping down to {:.0}%, {}% a second", s.target_percent, number(ch.slew_down_percent_per_sec))
         }

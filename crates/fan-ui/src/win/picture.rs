@@ -114,11 +114,8 @@ pub fn take(args: &[String]) -> io::Result<()> {
         rest(&mut app, &Input { keys: vec![Key::Tab], ..at(None) }, 0.01);
     }
     for c in typed.chars() {
-        let input = if c == '<' {
-            Input { keys: vec![Key::Backspace], ..at(None) }
-        } else {
-            Input { typed: c.into(), ..at(None) }
-        };
+        let input =
+            if c == '<' { Input { keys: vec![Key::Backspace], ..at(None) } } else { Input { typed: c.into(), ..at(None) } };
         rest(&mut app, &input, 0.01);
     }
     if let [from, .., to] = drag[..] {

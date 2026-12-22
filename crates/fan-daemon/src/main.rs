@@ -116,15 +116,8 @@ fn main() {
 
 fn parse(args: Vec<String>) -> Result<(Mode, run::Options), String> {
     let mut mode = Mode::Run;
-    let mut o = run::Options {
-        sim: false,
-        apply: true,
-        verbose: false,
-        guard: false,
-        guarded: false,
-        ticks: None,
-        profile: None,
-    };
+    let mut o =
+        run::Options { sim: false, apply: true, verbose: false, guard: false, guarded: false, ticks: None, profile: None };
     let mut args = args.into_iter().peekable();
     while let Some(a) = args.next() {
         let mut number = |fallback: Option<f64>| match args.next_if(|v| v.parse::<f64>().is_ok()) {
@@ -263,7 +256,11 @@ fn export(hours: f64) -> std::io::Result<()> {
     for (i, t) in series.t.iter().enumerate() {
         write!(out, "{}", run::local_time(*t))?;
         for c in &columns {
-            if c[i].is_nan() { write!(out, ",")? } else { write!(out, ",{}", c[i])? }
+            if c[i].is_nan() {
+                write!(out, ",")?
+            } else {
+                write!(out, ",{}", c[i])?
+            }
         }
         writeln!(out)?;
     }
@@ -332,7 +329,8 @@ fn firmware_record() -> PathBuf {
 /// the socket, none runs and none can start.
 #[cfg(windows)]
 fn take_the_place_of_the_daemon() -> std::io::Result<interprocess::local_socket::Listener> {
-    let taken = |e| std::io::Error::other(format!("a fan-daemon runs and has the fans; stop it first (--send shutdown): {e}"));
+    let taken =
+        |e| std::io::Error::other(format!("a fan-daemon runs and has the fans; stop it first (--send shutdown): {e}"));
     ipc::bind().map_err(taken)
 }
 
@@ -362,5 +360,9 @@ fn test_gpu(fan: usize, percent: f64) -> std::io::Result<()> {
     show(&mut gpu, "two seconds later");
     gpu.set(&id, None);
     let kept = show(&mut gpu, "given back");
-    if took && !kept { Ok(()) } else { Err(std::io::Error::other("the driver did not follow")) }
+    if took && !kept {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the driver did not follow"))
+    }
 }

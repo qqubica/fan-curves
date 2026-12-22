@@ -78,7 +78,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, mut r: Rect) {
             format!("{}:{:02}:{:02}", c.hour, c.minute, c.second)
         };
         let half = 44.0;
-        parts::plate(ui, pt(x.clamp(lanes.x + half - 20.0, lanes.right() - half + 14.0), clock.y + 11.0), Align::Center, &time, STRONG);
+        parts::plate(
+            ui,
+            pt(x.clamp(lanes.x + half - 20.0, lanes.right() - half + 14.0), clock.y + 11.0),
+            Align::Center,
+            &time,
+            STRONG,
+        );
         events(ui, app, span, x, heat);
     }
 }
@@ -118,7 +124,15 @@ impl Ghost {
 
 /// Draw a column of values as a line; every hole ends it. Where a pixel holds
 /// more than one value, the line covers all of them.
-fn trace(ui: &mut Ui, r: Rect, values: impl Iterator<Item = (f32, f32)>, y: impl Fn(f32) -> f32, width: f32, ink: Color, dash: Dash) {
+fn trace(
+    ui: &mut Ui,
+    r: Rect,
+    values: impl Iterator<Item = (f32, f32)>,
+    y: impl Fn(f32) -> f32,
+    width: f32,
+    ink: Color,
+    dash: Dash,
+) {
     let mut run: Vec<Point> = Vec::new();
     let mut flush = |run: &mut Vec<Point>| {
         if let [only] = run[..] {
@@ -160,7 +174,13 @@ fn heat_lane(ui: &mut Ui, app: &App, r: Rect, span: Span, cells: &[Cell], ghost:
     let (low, high) = (low.min(middle - 7.0), high.max(middle + 7.0));
     let (low, high) = (((low - 1.0) / 5.0).floor() * 5.0, ((high + 1.0) / 5.0).ceil() * 5.0);
     let y = |v: f32| r.bottom() - (v - low) / (high - low) * r.h;
-    let step = if high - low > 50.0 { 20.0 } else if high - low > 22.0 { 10.0 } else { 5.0 };
+    let step = if high - low > 50.0 {
+        20.0
+    } else if high - low > 22.0 {
+        10.0
+    } else {
+        5.0
+    };
     let mut line = (low / step).ceil() * step;
     while line <= high {
         scale_line(ui, r, y(line), &format!("{line:.0}°"));
@@ -295,8 +315,24 @@ fn clock_lane(ui: &mut Ui, r: Rect, cells: &[Cell], cools: HeatSources) {
 
 /// Steps of the time axis, in seconds.
 const STEPS: [f64; 18] = [
-    10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0, 10_800.0, 21_600.0, 43_200.0, 86_400.0, 172_800.0,
-    432_000.0, 604_800.0, 1_209_600.0,
+    10.0,
+    30.0,
+    60.0,
+    120.0,
+    300.0,
+    600.0,
+    900.0,
+    1800.0,
+    3600.0,
+    7200.0,
+    10_800.0,
+    21_600.0,
+    43_200.0,
+    86_400.0,
+    172_800.0,
+    432_000.0,
+    604_800.0,
+    1_209_600.0,
 ];
 
 fn time_axis(ui: &mut Ui, span: Span, r: Rect) {
@@ -439,7 +475,8 @@ fn events(ui: &mut Ui, app: &App, span: Span, x: f32, r: Rect) {
     let reach = (span.to - span.from) / f64::from(span.r.w) * 5.0;
     let t = span.t(x);
     let name = app.config().map(|c| c.name.clone());
-    let near = |e: &&(u64, fan_core::journal::Event)| (e.1.t - t).abs() < reach && (e.1.channel.is_none() || e.1.channel == name);
+    let near =
+        |e: &&(u64, fan_core::journal::Event)| (e.1.t - t).abs() < reach && (e.1.channel.is_none() || e.1.channel == name);
     let lines: Vec<String> = app.journal.iter().filter(near).take(4).map(|(_, e)| e.text.clone()).collect();
     if lines.is_empty() {
         return;

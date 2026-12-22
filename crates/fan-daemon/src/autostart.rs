@@ -19,11 +19,7 @@ pub const TASK_NAME: &str = "FanCurvesDaemon";
 pub const TRAY_TASK_NAME: &str = "FanCurvesTray";
 
 fn task_exists(name: &str) -> bool {
-    Command::new("schtasks")
-        .args(["/Query", "/TN", name])
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    Command::new("schtasks").args(["/Query", "/TN", name]).output().map(|out| out.status.success()).unwrap_or(false)
 }
 
 pub fn installed() -> bool {
@@ -33,14 +29,10 @@ pub fn installed() -> bool {
 /// The registration script that `windows/install.ps1` puts beside the
 /// installed binaries.
 fn registration_script() -> std::io::Result<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| std::io::Error::other("LOCALAPPDATA is unset"))?;
+    let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| std::io::Error::other("LOCALAPPDATA is unset"))?;
     let script = PathBuf::from(local).join("Programs/FanCurvesRust/register-autostart.ps1");
     if !script.is_file() {
-        return Err(std::io::Error::other(format!(
-            "{} is missing; run windows/install.ps1 first",
-            script.display()
-        )));
+        return Err(std::io::Error::other(format!("{} is missing; run windows/install.ps1 first", script.display())));
     }
     Ok(script)
 }
@@ -56,10 +48,7 @@ fn change(verb: &str) -> std::io::Result<()> {
         Ok(())
     } else {
         let message = String::from_utf8_lossy(&out.stderr);
-        Err(std::io::Error::other(format!(
-            "autostart {verb} failed: {}",
-            message.trim()
-        )))
+        Err(std::io::Error::other(format!("autostart {verb} failed: {}", message.trim())))
     }
 }
 

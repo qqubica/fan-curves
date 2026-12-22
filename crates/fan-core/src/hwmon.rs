@@ -23,12 +23,12 @@ pub struct HwmonBackend {
     description: String,
     sensors: Vec<HwSensor>,
     controls: Vec<HwControl>,
-    temp_paths: HashMap<String, PathBuf>, // sensor id → tempX_input
-    fan_paths: HashMap<String, PathBuf>,  // control id → fanX_input (same index as pwmX)
-    pwm_paths: HashMap<String, PathBuf>,  // control id → pwmX
+    temp_paths: HashMap<String, PathBuf>,   // sensor id → tempX_input
+    fan_paths: HashMap<String, PathBuf>,    // control id → fanX_input (same index as pwmX)
+    pwm_paths: HashMap<String, PathBuf>,    // control id → pwmX
     enable_paths: HashMap<String, PathBuf>, // control id → pwmX_enable
-    saved_enable: HashMap<String, String>, // original pwmX_enable, restored on release
-    values: HashMap<String, f64>,         // refreshed each update()
+    saved_enable: HashMap<String, String>,  // original pwmX_enable, restored on release
+    values: HashMap<String, f64>,           // refreshed each update()
     cpu_ghz: Option<f64>,
 }
 
@@ -78,8 +78,7 @@ impl HwmonBackend {
             for i in 1..=16u32 {
                 let input = dir.join(format!("temp{i}_input"));
                 if input.exists() {
-                    let label = read_trim(&dir.join(format!("temp{i}_label")))
-                        .unwrap_or_else(|| format!("temp{i}"));
+                    let label = read_trim(&dir.join(format!("temp{i}_label"))).unwrap_or_else(|| format!("temp{i}"));
                     let id = format!("{hwmon}:temp{i}");
                     temp_paths.insert(id.clone(), input);
                     let role = role(&chip, &label);

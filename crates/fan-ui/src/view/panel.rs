@@ -95,8 +95,8 @@ fn speed(v: f64) -> String {
 
 /// Fine where it matters: 5 s steps to two minutes, then 30 s to five.
 const WINDOWS: Scale = Scale::Notches(&[
-    0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0,
-    105.0, 110.0, 115.0, 120.0, 150.0, 180.0, 210.0, 240.0, 270.0, 300.0,
+    0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0,
+    100.0, 105.0, 110.0, 115.0, 120.0, 150.0, 180.0, 210.0, 240.0, 270.0, 300.0,
 ]);
 
 /// `channel field` and `profile field` knobs, without writing each closure out.
@@ -288,7 +288,11 @@ fn clear_history(ui: &mut Ui, app: &mut App, r: Rect) {
 }
 
 fn plural(channel: &str) -> String {
-    if channel.ends_with('s') { channel.to_string() } else { format!("the {channel}") }
+    if channel.ends_with('s') {
+        channel.to_string()
+    } else {
+        format!("the {channel}")
+    }
 }
 
 fn lower_first(s: &str) -> String {
@@ -331,13 +335,8 @@ fn fans(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
     ui.p.text(c.row(20.0), &format!("{} follow{s}", capital(&plural(&channel))), NAME, STRONG, Align::Left);
     ui.p.text(c.row(18.0), "The hottest of the ticked ones counts.", SMALL, QUIET, Align::Left);
     c.row(6.0);
-    let sensors: Vec<(String, Option<f64>)> = app
-        .inventory
-        .sensors
-        .iter()
-        .filter(|s| s.kind == SensorKind::Temp)
-        .map(|s| (s.id.clone(), s.value))
-        .collect();
+    let sensors: Vec<(String, Option<f64>)> =
+        app.inventory.sensors.iter().filter(|s| s.kind == SensorKind::Temp).map(|s| (s.id.clone(), s.value)).collect();
     for (id, value) in sensors {
         let on = app.config().is_some_and(|c| c.sensor_ids.contains(&id));
         let other = parts::alias(app.sensor_name(&id)).1.map(str::to_string);
@@ -370,9 +369,16 @@ fn fans(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
         rest.take_left(24.0);
         let mut line = rest.take_top(28.0);
         let find = line.take_right(26.0);
-        if parts::icon(ui, find.inset(0.0, 1.0), &id, true, "Runs this fan at full speed for five seconds, so that you can hear and see which one it is.", |ui, c, ink| {
-            parts::fan(ui, c, 7.0, 0.4, ink);
-        }) {
+        if parts::icon(
+            ui,
+            find.inset(0.0, 1.0),
+            &id,
+            true,
+            "Runs this fan at full speed for five seconds, so that you can hear and see which one it is.",
+            |ui, c, ink| {
+                parts::fan(ui, c, 7.0, 0.4, ink);
+            },
+        ) {
             app.outbox.push(Request::Identify { control: id.clone() });
         }
         let speed = rpm.map_or("–".into(), |v| format!("{v:.0}"));
@@ -425,7 +431,12 @@ fn named(ui: &mut Ui, app: &mut App, r: Rect, key: &str, fan: bool, ink: Color) 
 fn diary(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
     let mut c = Column::new(r);
     if app.journal.is_empty() {
-        parts::empty(ui, rect(r.x, r.y, r.w, 200.0), "Nothing yet.", "Every start and stop of a fan, every step and every change of a setting shows here, with the reason.");
+        parts::empty(
+            ui,
+            rect(r.x, r.y, r.w, 200.0),
+            "Nothing yet.",
+            "Every start and stop of a fan, every step and every change of a setting shows here, with the reason.",
+        );
         return 200.0;
     }
     let mut day = None;
@@ -452,7 +463,13 @@ fn diary(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
             ui.p.fill(row.grow(2.0), 5.0, WHITE.alpha(0.05));
             ui.cursor = Cursor::Hand;
         }
-        ui.p.text(rect(row.x, row.y + 2.0, 40.0, 16.0), &format!("{}:{:02}", when.hour, when.minute), AXIS, FAINT, Align::Left);
+        ui.p.text(
+            rect(row.x, row.y + 2.0, 40.0, 16.0),
+            &format!("{}:{:02}", when.hour, when.minute),
+            AXIS,
+            FAINT,
+            Align::Left,
+        );
         let ink = match e.kind {
             Kind::Fault | Kind::Guard => STRONG,
             Kind::User | Kind::System => BODY,
@@ -478,7 +495,12 @@ fn checkup_list(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
         return 160.0;
     };
     if findings.is_empty() {
-        parts::empty(ui, rect(r.x, r.y, r.w, 200.0), "All is well.", "Nothing in the last seven days asks for a change. The checkup looks again every quarter of an hour.");
+        parts::empty(
+            ui,
+            rect(r.x, r.y, r.w, 200.0),
+            "All is well.",
+            "Nothing in the last seven days asks for a change. The checkup looks again every quarter of an hour.",
+        );
         return 200.0;
     }
     let mut accept = None;
@@ -500,7 +522,9 @@ fn checkup_list(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
         if let Some(fix) = &f.fix {
             buttons.push((fix.label.clone(), true));
         }
-        if let Some(name) = f.channel.filter(|i| *i != app.channel).and_then(|i| app.profile.channels.get(i)).map(|c| c.name.clone()) {
+        if let Some(name) =
+            f.channel.filter(|i| *i != app.channel).and_then(|i| app.profile.channels.get(i)).map(|c| c.name.clone())
+        {
             buttons.push((format!("Show {name}"), false));
         }
         for (label, fixes) in buttons {
@@ -508,7 +532,11 @@ fn checkup_list(ui: &mut Ui, app: &mut App, r: Rect) -> f32 {
             let label_w = (ui.p.width(&label, TEXT) + 28.0).min(c.r.w);
             let row = c.row(30.0);
             if ui.button(rect(row.x, row.y, label_w, row.h), &label, if fixes { Look::On } else { Look::Normal }) {
-                if fixes { accept = Some(i) } else { open = f.channel }
+                if fixes {
+                    accept = Some(i)
+                } else {
+                    open = f.channel
+                }
             }
         }
     }

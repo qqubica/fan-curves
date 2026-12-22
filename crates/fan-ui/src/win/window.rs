@@ -27,10 +27,10 @@ use super::unix_now;
 use crate::app::{App, News};
 use crate::link::Link;
 use crate::paint::{pt, Point};
+use crate::theme;
 use crate::ui::{Cursor, Input, Key, Memory, Ui};
 use crate::view::{self, Ask};
 use crate::work::Worker;
-use crate::theme;
 
 /// Something from another thread waits in the channel.
 const WM_NEWS: u32 = WM_APP + 1;
@@ -380,7 +380,15 @@ extern "system" fn on_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             WM_DPICHANGED => {
                 let r = &*(lparam.0 as *const RECT);
                 with(|w| w.scale = (wparam.0 & 0xffff) as f32 / 96.0);
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
                 fit(hwnd);
                 step(hwnd);
                 LRESULT(0)

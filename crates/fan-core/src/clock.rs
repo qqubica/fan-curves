@@ -24,14 +24,7 @@ pub fn civil(unix: i64) -> Civil {
     let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
     let year = (yoe + era * 400 + i64::from(month <= 2)) as i32;
-    Civil {
-        year,
-        month,
-        day,
-        hour: (secs / 3600) as u8,
-        minute: ((secs % 3600) / 60) as u8,
-        second: (secs % 60) as u8,
-    }
+    Civil { year, month, day, hour: (secs / 3600) as u8, minute: ((secs % 3600) / 60) as u8, second: (secs % 60) as u8 }
 }
 
 /// Unix seconds of a civil date and time (the inverse of [`civil`]).
@@ -42,10 +35,7 @@ pub fn unix(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> 
     let mp = (i64::from(month) + 9) % 12;
     let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146_097 + doe - 719_468) * 86_400
-        + i64::from(hour) * 3600
-        + i64::from(minute) * 60
-        + i64::from(second)
+    (era * 146_097 + doe - 719_468) * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
 }
 
 impl std::fmt::Display for Civil {

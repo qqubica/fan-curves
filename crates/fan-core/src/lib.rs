@@ -60,12 +60,10 @@ pub fn config_dir() -> std::path::PathBuf {
 }
 
 pub use curve::{CurvePoint, FanCurve};
-pub use engine::{
-    ChannelStatus, DieTemps, FanEngine, FixedUntil, GuardTrip, OutputReason, STOP_ALL_MAX_TEMP_C,
-};
+pub use engine::{ChannelStatus, DieTemps, FanEngine, FixedUntil, GuardTrip, OutputReason, STOP_ALL_MAX_TEMP_C};
 pub use filter::ResponseFilter;
 pub use kick::IdleKick;
 pub use probe::StopProbe;
-pub use proto::{ControlInfo, SensorInfo};
 pub use profile::{ChannelConfig, ChannelTuning, HeatSources, Profile, TuningSnapshot};
+pub use proto::{ControlInfo, SensorInfo};
 pub use sim::SimulatedBackend;

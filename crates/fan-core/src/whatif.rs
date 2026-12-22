@@ -234,7 +234,11 @@ pub struct Stats {
 
 impl Stats {
     pub fn starts_per_day(&self) -> f64 {
-        if self.hours > 0.0 { f64::from(self.starts) * 24.0 / self.hours } else { 0.0 }
+        if self.hours > 0.0 {
+            f64::from(self.starts) * 24.0 / self.hours
+        } else {
+            0.0
+        }
     }
 }
 
@@ -312,7 +316,11 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
         out.out.push(d.output as f32);
         if let Some(b) = &before {
             seconds += dt;
-            if b.share <= 0.0 { silent += dt } else { duty_seconds += b.speed * dt }
+            if b.share <= 0.0 {
+                silent += dt
+            } else {
+                duty_seconds += b.speed * dt
+            }
             out.stats.starts += u32::from(b.share <= 0.0 && share > 0.0);
             out.stats.changes += u32::from((b.target - d.target).abs() > 0.5);
         }

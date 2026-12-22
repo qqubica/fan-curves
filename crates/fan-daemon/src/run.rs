@@ -82,22 +82,20 @@ fn hardware(options: &Options) -> Result<Backend, Refusal> {
     #[cfg(windows)]
     {
         let record = fan_core::firmware::Record::path_in(&fan_core::config_dir());
-        crate::machine::windows::WindowsBackend::detect(&record)
-            .map(|b| Backend::Windows(Box::new(b)))
-            .map_err(|e| {
-                let denied = e.kind() == std::io::ErrorKind::PermissionDenied;
-                Refusal {
-                    code: if denied { exit::REFUSED } else { exit::TRY_AGAIN },
-                    why: format!(
-                        "no control over the fan headers: {e}\n{}",
-                        if denied {
-                            "The daemon needs administrator rights."
-                        } else {
-                            "Is the PawnIO driver installed (https://pawnio.eu)? Use --sim for a simulation."
-                        }
-                    ),
-                }
-            })
+        crate::machine::windows::WindowsBackend::detect(&record).map(|b| Backend::Windows(Box::new(b))).map_err(|e| {
+            let denied = e.kind() == std::io::ErrorKind::PermissionDenied;
+            Refusal {
+                code: if denied { exit::REFUSED } else { exit::TRY_AGAIN },
+                why: format!(
+                    "no control over the fan headers: {e}\n{}",
+                    if denied {
+                        "The daemon needs administrator rights."
+                    } else {
+                        "Is the PawnIO driver installed (https://pawnio.eu)? Use --sim for a simulation."
+                    }
+                ),
+            }
+        })
     }
     #[cfg(target_os = "linux")]
     {
@@ -111,10 +109,8 @@ fn hardware(options: &Options) -> Result<Backend, Refusal> {
 fn start(options: &Options) -> Result<i32, Refusal> {
     // Before anything touches the hardware: two controllers on the same fans
     // undo each other's work.
-    let listener = ipc::bind().map_err(|e| Refusal {
-        code: exit::REFUSED,
-        why: format!("another fan-daemon seems to run already ({e})"),
-    })?;
+    let listener = ipc::bind()
+        .map_err(|e| Refusal { code: exit::REFUSED, why: format!("another fan-daemon seems to run already ({e})") })?;
     #[cfg(windows)]
     {
         crate::os::raise_priority();

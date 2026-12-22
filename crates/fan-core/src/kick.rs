@@ -14,13 +14,7 @@ pub struct IdleKick {
 
 impl Default for IdleKick {
     fn default() -> Self {
-        Self {
-            stopped_seconds: 60.0,
-            kick_percent: 20.0,
-            kick_seconds: 20.0,
-            stopped_since: None,
-            kick_until: None,
-        }
+        Self { stopped_seconds: 60.0, kick_percent: 20.0, kick_seconds: 20.0, stopped_since: None, kick_until: None }
     }
 }
 

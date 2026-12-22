@@ -117,10 +117,7 @@ impl Canvas {
         unsafe {
             factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
                 dpiX: 96.0,
                 dpiY: 96.0,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
@@ -256,8 +253,11 @@ impl Canvas {
                 if !exists.as_bool() {
                     continue;
                 }
-                let font =
-                    fonts.GetFontFamily(index)?.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?;
+                let font = fonts.GetFontFamily(index)?.GetFirstMatchingFont(
+                    weight,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                )?;
                 let mut metrics = DWRITE_FONT_METRICS::default();
                 font.GetMetrics(&mut metrics);
                 let format = self.write.CreateTextFormat(
@@ -306,17 +306,21 @@ impl Canvas {
             }
             // Figures of one width, so that a changing number stands still.
             let typography = self.write.CreateTypography()?;
-            typography.AddFontFeature(DWRITE_FONT_FEATURE {
-                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                parameter: 1,
-            })?;
+            typography
+                .AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
             layout.SetTypography(&typography, whole)?;
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m)?;
             let mut first = [DWRITE_LINE_METRICS::default(); 1];
             let mut count = 0;
             let _ = layout.GetLineMetrics(Some(&mut first), &mut count);
-            Ok(Line { layout, width: m.widthIncludingTrailingWhitespace, height: m.height, baseline: first[0].baseline, used: 0 })
+            Ok(Line {
+                layout,
+                width: m.widthIncludingTrailingWhitespace,
+                height: m.height,
+                baseline: first[0].baseline,
+                used: 0,
+            })
         }
     }
 
@@ -418,8 +422,7 @@ impl Painter for Canvas {
                         startPoint: Vector2 { X: 0.0, Y: y0 },
                         endPoint: Vector2 { X: 0.0, Y: y1 },
                     };
-                    let stops =
-                        self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP);
+                    let stops = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP);
                     if let Ok(brush) = stops.and_then(|s| self.target.CreateLinearGradientBrush(&line, None, &s)) {
                         self.target.FillGeometry(&path, &brush, None);
                     }
@@ -495,7 +498,11 @@ impl Painter for Canvas {
     }
 
     fn height(&mut self, text: &str, style: Style, width: f32) -> f32 {
-        if text.is_empty() { 0.0 } else { self.line(text, style, Some(width)).height }
+        if text.is_empty() {
+            0.0
+        } else {
+            self.line(text, style, Some(width)).height
+        }
     }
 
     fn clip(&mut self, r: Rect) {

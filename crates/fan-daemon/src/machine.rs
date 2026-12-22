@@ -136,15 +136,27 @@ pub mod windows {
         }
 
         fn read_value(&self, id: &str) -> Option<f64> {
-            if is_gpu(id) { self.gpu.read_value(id) } else { self.board.read_value(id) }
+            if is_gpu(id) {
+                self.gpu.read_value(id)
+            } else {
+                self.board.read_value(id)
+            }
         }
 
         fn set_control(&mut self, id: &str, percent: f64) {
-            if is_gpu(id) { self.gpu.set(id, percent) } else { self.board.set_control(id, percent) }
+            if is_gpu(id) {
+                self.gpu.set(id, percent)
+            } else {
+                self.board.set_control(id, percent)
+            }
         }
 
         fn release_control(&mut self, id: &str) {
-            if is_gpu(id) { self.gpu.release(id) } else { self.board.release_control(id) }
+            if is_gpu(id) {
+                self.gpu.release(id)
+            } else {
+                self.board.release_control(id)
+            }
         }
 
         fn commit(&mut self) {
@@ -153,15 +165,27 @@ pub mod windows {
         }
 
         fn control_write_succeeded(&self, id: &str) -> bool {
-            if is_gpu(id) { self.gpu.holds(id) } else { self.board.control_write_succeeded(id) }
+            if is_gpu(id) {
+                self.gpu.holds(id)
+            } else {
+                self.board.control_write_succeeded(id)
+            }
         }
 
         fn read_control_rpm(&self, id: &str) -> Option<f64> {
-            if is_gpu(id) { self.gpu.rpm(id) } else { self.board.read_control_rpm(id) }
+            if is_gpu(id) {
+                self.gpu.rpm(id)
+            } else {
+                self.board.read_control_rpm(id)
+            }
         }
 
         fn control_truth(&self, id: &str) -> Option<ControlTruth> {
-            if is_gpu(id) { self.gpu.truth(id) } else { self.board.control_truth(id) }
+            if is_gpu(id) {
+                self.gpu.truth(id)
+            } else {
+                self.board.control_truth(id)
+            }
         }
 
         fn after_resume(&mut self) {

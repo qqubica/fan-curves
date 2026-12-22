@@ -19,11 +19,17 @@ pub enum News {
     Profile(Box<ProfileReply>),
     Recent(Box<Recent>),
     /// New entries, or `all` that the daemon remembers.
-    Journal { events: Vec<(u64, Event)>, all: bool },
+    Journal {
+        events: Vec<(u64, Event)>,
+        all: bool,
+    },
     /// The answer to a command.
     Ack(Box<Request>, Ack),
     /// The daemon cannot be reached, and why.
-    Down { why: String, orphaned: bool },
+    Down {
+        why: String,
+        orphaned: bool,
+    },
     /// Something that the person asked for did not work.
     Trouble(String),
     // From the worker.
@@ -56,14 +62,8 @@ pub struct View {
     pub end: Option<f64>,
 }
 
-pub const RANGES: [(&str, f64); 6] = [
-    ("10 min", 600.0),
-    ("1 h", 3600.0),
-    ("6 h", 21_600.0),
-    ("24 h", 86_400.0),
-    ("7 d", 604_800.0),
-    ("30 d", 2_592_000.0),
-];
+pub const RANGES: [(&str, f64); 6] =
+    [("10 min", 600.0), ("1 h", 3600.0), ("6 h", 21_600.0), ("24 h", 86_400.0), ("7 d", 604_800.0), ("30 d", 2_592_000.0)];
 
 const SHORTEST: f64 = 120.0;
 const LONGEST: f64 = 2_592_000.0;
@@ -573,9 +573,7 @@ impl App {
             return;
         }
         let id = id.to_string();
-        self.edit_channel(true, |ch| {
-            if on { ch.sensor_ids.retain(|s| *s != id) } else { ch.sensor_ids.push(id) }
-        });
+        self.edit_channel(true, |ch| if on { ch.sensor_ids.retain(|s| *s != id) } else { ch.sensor_ids.push(id) });
     }
 
     pub fn toggle_fan(&mut self, id: &str) {
@@ -591,7 +589,11 @@ impl App {
             || hw(self.inventory.sensors.iter().find(|s| s.id == id).map(|s| &s.name));
         let (id, name) = (id.to_string(), name.to_string());
         self.edit(true, |p| {
-            if name.is_empty() || same { p.names.remove(&id) } else { p.names.insert(id, name) };
+            if name.is_empty() || same {
+                p.names.remove(&id)
+            } else {
+                p.names.insert(id, name)
+            };
         });
     }
 
@@ -712,7 +714,10 @@ mod tests {
         let mut a = app();
         a.edit_channel(true, |ch| ch.hysteresis_c = 3.0);
         let own = sent(&mut a).remove(0);
-        a.hear(News::Ack(Box::new(Request::UpdateProfile { profile: Box::new(own.clone()) }), Ack { revision: Some(2), ..Ack::done() }));
+        a.hear(News::Ack(
+            Box::new(Request::UpdateProfile { profile: Box::new(own.clone()) }),
+            Ack { revision: Some(2), ..Ack::done() },
+        ));
         a.hear(News::Profile(Box::new(ProfileReply { ok: true, read_only: false, revision: 2, profile: own.clone() })));
         assert!(a.can_undo().0, "our own change came back");
         let mut theirs = own;

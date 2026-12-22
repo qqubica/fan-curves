@@ -216,7 +216,11 @@ fn passive_rate(rec: &Recorded, air: &[Vec<f32>], work: &[f64]) -> Option<f64> {
     while i < n {
         let start = i;
         // At most a quarter of an hour: later the load is surely another one.
-        while i < n && rec.share[i] <= 0.0 && (i == start || rec.t[i] - rec.t[i - 1] < 10.0) && rec.t[i] - rec.t[start] < 900.0 {
+        while i < n
+            && rec.share[i] <= 0.0
+            && (i == start || rec.t[i] - rec.t[i - 1] < 10.0)
+            && rec.t[i] - rec.t[start] < 900.0
+        {
             i += 1;
         }
         if i == start {

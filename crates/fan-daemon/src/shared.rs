@@ -228,18 +228,17 @@ impl Shared {
             let fan = || inventory.controls.iter().find(|c| c.id == id).map(|c| c.name.clone());
             given.or_else(sensor).or_else(fan).unwrap_or_else(|| id.to_string())
         };
-        let changes = if renamed {
-            vec![format!("preset: {}", profile.name)]
-        } else {
-            profile.changes_in_words(&saver.told, &name)
-        };
+        let changes =
+            if renamed { vec![format!("preset: {}", profile.name)] } else { profile.changes_in_words(&saver.told, &name) };
         for text in changes {
             self.event(Kind::User, text);
         }
         if !self.read_only {
             let result = profile.save(&self.profile_path);
             match (&result, saver.failed) {
-                (Err(e), false) => self.event(Kind::Fault, format!("the profile could not be saved ({e}); it is tried again")),
+                (Err(e), false) => {
+                    self.event(Kind::Fault, format!("the profile could not be saved ({e}); it is tried again"))
+                }
                 (Ok(()), true) => self.event(Kind::System, "the profile is saved now"),
                 _ => {}
             }

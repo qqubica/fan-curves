@@ -148,12 +148,8 @@ impl ResponseFilter {
                     // lower. The levels are the ones the fan can run at (after zero
                     // snap), so bands that the snap merges into 0 count as one step.
                     let level_with_margin = self.snap(curve.evaluate(avg + self.hysteresis_c));
-                    let mut below: Vec<f64> = curve
-                        .points()
-                        .iter()
-                        .map(|p| self.snap(p.percent))
-                        .filter(|level| *level < target)
-                        .collect();
+                    let mut below: Vec<f64> =
+                        curve.points().iter().map(|p| self.snap(p.percent)).filter(|level| *level < target).collect();
                     below.sort_by(|a, b| b.total_cmp(a)); // highest first
                     below.dedup();
                     // Never ask for more steps than exist below the target: the
@@ -179,10 +175,8 @@ impl ResponseFilter {
                             self.target_level = Some(level_with_margin);
                             self.down_since = None;
                         } else if !held {
-                            self.pending_down_level =
-                                Some(if margin_clear { level_with_margin } else { level_at_avg });
-                            self.down_hold_remaining =
-                                Some(self.step_down_hold_seconds - (now - down_since));
+                            self.pending_down_level = Some(if margin_clear { level_with_margin } else { level_at_avg });
+                            self.down_hold_remaining = Some(self.step_down_hold_seconds - (now - down_since));
                         } else {
                             self.hysteresis_holding = true; // time served, offset not yet cleared
                         }
@@ -194,11 +188,8 @@ impl ResponseFilter {
 
         let target = self.target_level.unwrap_or(0.0);
         let mut output = self.output.unwrap_or(target);
-        let dt = if self.samples.len() >= 2 {
-            (now - self.samples[self.samples.len() - 2].0).clamp(0.05, 10.0)
-        } else {
-            1.0
-        };
+        let dt =
+            if self.samples.len() >= 2 { (now - self.samples[self.samples.len() - 2].0).clamp(0.05, 10.0) } else { 1.0 };
         if target > output {
             output = target.min(output + self.slew_up_percent_per_sec * dt);
         } else {
@@ -275,7 +266,7 @@ mod tests {
         let mut f = ResponseFilter { averaging_seconds: 20.0, slew_up_percent_per_sec: 8.0, ..Default::default() };
         let c = curve();
         run_flat(&mut f, &c, 0.0, 20, 45.0); // settle at 0%
-        // Hold 63° until the 20 s average itself crosses band edges.
+                                             // Hold 63° until the 20 s average itself crosses band edges.
         let mut out_prev = 0.0;
         let mut stepped = false;
         for i in 0..40 {
@@ -324,12 +315,8 @@ mod tests {
 
     #[test]
     fn pending_down_diagnostics_run_during_hold() {
-        let mut f = ResponseFilter {
-            averaging_seconds: 5.0,
-            hysteresis_c: 1.0,
-            step_down_hold_seconds: 10.0,
-            ..Default::default()
-        };
+        let mut f =
+            ResponseFilter { averaging_seconds: 5.0, hysteresis_c: 1.0, step_down_hold_seconds: 10.0, ..Default::default() };
         let c = curve();
         run_flat(&mut f, &c, 0.0, 10, 57.0);
         assert_eq!(f.target_level(), 20.0);
@@ -349,12 +336,8 @@ mod tests {
 
     #[test]
     fn returning_into_the_band_resets_the_hold() {
-        let mut f = ResponseFilter {
-            averaging_seconds: 2.0,
-            hysteresis_c: 1.0,
-            step_down_hold_seconds: 10.0,
-            ..Default::default()
-        };
+        let mut f =
+            ResponseFilter { averaging_seconds: 2.0, hysteresis_c: 1.0, step_down_hold_seconds: 10.0, ..Default::default() };
         let c = curve();
         run_flat(&mut f, &c, 0.0, 5, 57.0);
         assert_eq!(f.target_level(), 20.0);

@@ -60,8 +60,9 @@ Write a new rule in the file of its folder. It goes here only when it holds for 
 ## Build, test, run
 
 ```
-cargo test --workspace                       # unit tests + reference traces
+cargo test --workspace                       # unit tests, reference traces, the preview against the simulated PC
 cargo clippy --workspace --all-targets       # keep at zero warnings
+cargo fmt --all                              # the rule is in rustfmt.toml: 125 columns
 cargo check -p fan-core -p fan-daemon --target x86_64-unknown-linux-gnu
 cargo run --release -p fan-ui -- --sim       # the window on a simulated PC
 cargo run --release -p fan-ui -- --sim --picture out.png    # the same as a file, also while the screen is off

@@ -18,9 +18,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fan_core::backend::{
-    ControlTruth, HardwareBackend, HwControl, HwSensor, SensorKind, SensorRole,
-};
+use fan_core::backend::{ControlTruth, HardwareBackend, HwControl, HwSensor, SensorKind, SensorRole};
 use fan_core::firmware::{Record, Saved};
 use fan_core::journal::Kind;
 
@@ -341,9 +339,8 @@ impl Headers {
                 let _ = self.write_back(ec, i);
             }
         }
-        let mut drive: Vec<usize> = (0..HEADERS)
-            .filter(|i| self.list[*i].want.is_some() && self.list[*i].want != self.list[*i].command)
-            .collect();
+        let mut drive: Vec<usize> =
+            (0..HEADERS).filter(|i| self.list[*i].want.is_some() && self.list[*i].want != self.list[*i].command).collect();
         drive.retain(|i| self.claim(ec, *i));
         self.write_record(); // before the first write to the chip
         let (alone, group): (Vec<usize>, Vec<usize>) =
@@ -577,17 +574,13 @@ impl Nct6686Backend {
     }
 
     fn init_and_enumerate(&mut self) -> io::Result<()> {
-        let _guard = self
-            .isa
-            .lock(1000)
-            .ok_or_else(|| io::Error::other("ISA bus busy during init"))?;
+        let _guard = self.isa.lock(1000).ok_or_else(|| io::Error::other("ISA bus busy during init"))?;
         self.ec.ensure_monitoring()?;
 
         // CPU sensors keep LHM's index numbering: 2 = Tctl/Tdie, 3/4 = CCD1/CCD2.
         if self.amd.is_some() {
             self.sensors.push(
-                HwSensor::new(format!("{CPU_PREFIX}/2"), "CPU die (Tctl)", SensorKind::Temp)
-                    .with_role(SensorRole::CpuDie),
+                HwSensor::new(format!("{CPU_PREFIX}/2"), "CPU die (Tctl)", SensorKind::Temp).with_role(SensorRole::CpuDie),
             );
             for ccd in 0..CCD_COUNT {
                 self.sensors.push(HwSensor::new(
@@ -606,7 +599,8 @@ impl Nct6686Backend {
                 continue;
             }
             self.slots.push(slot);
-            let sensor = HwSensor::new(format!("{LPC_PREFIX}/temperature/{slot}"), slot_name(slot, source), SensorKind::Temp);
+            let sensor =
+                HwSensor::new(format!("{LPC_PREFIX}/temperature/{slot}"), slot_name(slot, source), SensorKind::Temp);
             // The board's own reading of the CPU stands in for ours.
             let die = self.amd.is_none() && source.is_some_and(is_cpu);
             self.sensors.push(if die { sensor.with_role(SensorRole::CpuDie) } else { sensor });
@@ -725,12 +719,20 @@ impl Nct6686Backend {
         println!("--- given back\n{}", self.report()?);
         let returned = self.headers.list[index].saved.is_none();
         println!("write {}; hand-back {}", verdict(landed), verdict(returned));
-        if landed && returned { Ok(()) } else { Err(io::Error::other("the chip did not follow")) }
+        if landed && returned {
+            Ok(())
+        } else {
+            Err(io::Error::other("the chip did not follow"))
+        }
     }
 }
 
 fn verdict(ok: bool) -> &'static str {
-    if ok { "landed" } else { "FAILED" }
+    if ok {
+        "landed"
+    } else {
+        "FAILED"
+    }
 }
 
 /// Walk both config-port slots looking for a supported chip; leaves the
@@ -776,9 +778,8 @@ fn detect_chip(lpc: &Module) -> io::Result<(u16, u16)> {
 
 fn open_ec(isa: &HwMutex) -> io::Result<(Ec<Module>, u16)> {
     let lpc = Module::load(pawnio::LPC_IO_BLOB)?;
-    let _guard = isa
-        .lock(1000)
-        .ok_or_else(|| io::Error::other("ISA bus busy — another monitoring tool is mid-transaction"))?;
+    let _guard =
+        isa.lock(1000).ok_or_else(|| io::Error::other("ISA bus busy — another monitoring tool is mid-transaction"))?;
     let (chip, base) = detect_chip(&lpc)?;
     Ok((Ec { ports: lpc, base }, chip))
 }
@@ -1264,7 +1265,11 @@ mod tests {
     impl Countdown<'_> {
         fn step(&self) -> io::Result<()> {
             self.left.set(self.left.get() - 1);
-            if (-self.fails..0).contains(&self.left.get()) { Err(io::Error::other("port error")) } else { Ok(()) }
+            if (-self.fails..0).contains(&self.left.get()) {
+                Err(io::Error::other("port error"))
+            } else {
+                Ok(())
+            }
         }
     }
 

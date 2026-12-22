@@ -129,7 +129,8 @@ mod tests {
         p.channels[0].min_percent = 30.0;
         let mut engine = FanEngine::new(Backend::Sim(Box::new(SimulatedBackend::new())), p.clone());
         engine.apply();
-        let shared = Shared::new(engine, Record::open(&dir), dir.join("p.json"), true, AutostartCache::checked(false), p.clone());
+        let shared =
+            Shared::new(engine, Record::open(&dir), dir.join("p.json"), true, AutostartCache::checked(false), p.clone());
         for i in 0..20 {
             let mut engine = shared.engine.lock().unwrap();
             let channels = engine.tick(f64::from(i));

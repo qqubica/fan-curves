@@ -78,7 +78,13 @@ pub fn describe(status: Option<&Status>, orphaned: bool) -> Shown {
     let guard = s.heat_guard.cpu || s.heat_guard.gpu;
     let running = s.applying || s.fixed_speed.is_some() || s.fans_stopped;
     Shown {
-        mood: if stuck || guard { Mood::Alarm } else if running { Mood::Fine } else { Mood::Off },
+        mood: if stuck || guard {
+            Mood::Alarm
+        } else if running {
+            Mood::Fine
+        } else {
+            Mood::Off
+        },
         tip,
         up: true,
         applying: s.applying,
@@ -235,7 +241,11 @@ mod tests {
         s.applying = false;
         s.channels = (0..12).map(|i| channel(&format!("Channel {i}"), 40.0, false)).collect();
         let d = describe(Some(&s), false);
-        assert!(d.tip.starts_with("Paused") && d.tip.encode_utf16().count() <= TIP_UNITS && d.tip.ends_with('%'), "{}", d.tip);
+        assert!(
+            d.tip.starts_with("Paused") && d.tip.encode_utf16().count() <= TIP_UNITS && d.tip.ends_with('%'),
+            "{}",
+            d.tip
+        );
         assert_eq!((d.mood, d.up), (Mood::Off, true));
         assert!(!describe(None, false).up && describe(None, false).tip.ends_with("The BIOS has the fans."));
         let alone = describe(None, true);

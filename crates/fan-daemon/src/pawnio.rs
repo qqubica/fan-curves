@@ -145,19 +145,11 @@ impl Drop for Module {
 /// LHM's `PawnIo.IsInstalled`.)
 pub fn installed_version() -> Option<String> {
     let out = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO",
-            "/v",
-            "DisplayVersion",
-        ])
+        .args(["query", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO", "/v", "DisplayVersion"])
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .find(|l| l.contains("DisplayVersion"))
-        .and_then(|l| l.split_whitespace().last())
-        .map(|s| s.to_string())
+    text.lines().find(|l| l.contains("DisplayVersion")).and_then(|l| l.split_whitespace().last()).map(|s| s.to_string())
 }
 
 /// Cross-process hardware-access mutex. The SAME names every monitoring tool

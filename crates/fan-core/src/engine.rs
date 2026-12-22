@@ -16,21 +16,21 @@ use crate::profile::Profile;
 /// Why the commanded % differs from the curve's configured level right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputReason {
-    None,         // output matches the curve — nothing to explain
-    RampUp,       // slew limit still gliding up toward the target level
-    RampDown,     // slew limit still gliding down toward the target level
-    StepDownHold, // lower band reached, waiting out step_down_hold_seconds
-    Hysteresis,   // avg maps lower but is not yet hysteresis_c clear of the band edge
+    None,          // output matches the curve — nothing to explain
+    RampUp,        // slew limit still gliding up toward the target level
+    RampDown,      // slew limit still gliding down toward the target level
+    StepDownHold,  // lower band reached, waiting out step_down_hold_seconds
+    Hysteresis,    // avg maps lower but is not yet hysteresis_c clear of the band edge
     StepDownDepth, // avg maps lower, but by fewer than step_down_steps steps
-    ZeroSnap,     // curve level is under zero_snap_percent → running at 0 instead
-    MinFloor,     // channel min_percent overrides a lower curve level
-    IdleKick,     // stopped fan briefly spun up by the idle kick
-    StopProbe,    // trial stop — fan held at 0 to see if it is needed at all
-    FixedSpeed,   // temporary developer override: fans at one fixed %
-    FansStopped,  // temporary developer override: every guarded fan at 0
-    HeatGuard,    // the part this channel cools stays hot: a minimum speed holds
-    StartHelp,    // a stopped fan gets a short push so that it breaks away
-    CalmStop,     // the last rest was short, so this stop waits
+    ZeroSnap,      // curve level is under zero_snap_percent → running at 0 instead
+    MinFloor,      // channel min_percent overrides a lower curve level
+    IdleKick,      // stopped fan briefly spun up by the idle kick
+    StopProbe,     // trial stop — fan held at 0 to see if it is needed at all
+    FixedSpeed,    // temporary developer override: fans at one fixed %
+    FansStopped,   // temporary developer override: every guarded fan at 0
+    HeatGuard,     // the part this channel cools stays hot: a minimum speed holds
+    StartHelp,     // a stopped fan gets a short push so that it breaks away
+    CalmStop,      // the last rest was short, so this stop waits
 }
 
 impl OutputReason {
@@ -382,12 +382,16 @@ impl<B: HardwareBackend> FanEngine<B> {
     }
 
     fn set_override(&mut self, next: Override) {
-        if self.over == next { return; }
+        if self.over == next {
+            return;
+        }
         self.over = next;
         match next {
             Override::None => self.release_all_controls(),
             // drive_guarded also releases what 100 % held outside the channels.
-            _ => { self.drive_override(); }
+            _ => {
+                self.drive_override();
+            }
         }
     }
 
@@ -490,12 +494,8 @@ impl<B: HardwareBackend> FanEngine<B> {
     /// `level` or less does not trip it.
     fn drive_guarded(&mut self, level: f64, what: &'static str) -> HashSet<String> {
         let limit = self.profile.stop_probe_max_temp_c.min(STOP_ALL_MAX_TEMP_C);
-        let temps: Vec<Option<f64>> = self
-            .profile
-            .channels
-            .iter()
-            .map(|ch| self.channel_temp_unfiltered(&ch.sensor_ids))
-            .collect();
+        let temps: Vec<Option<f64>> =
+            self.profile.channels.iter().map(|ch| self.channel_temp_unfiltered(&ch.sensor_ids)).collect();
         let hot = self.profile.channels.iter().zip(&temps).enumerate().find_map(|(i, (ch, t))| {
             let t = t.filter(|t| *t >= limit)?;
             let demand = self.controllers.get(i).and_then(|c| c.demand(ch, &self.profile));
@@ -528,7 +528,9 @@ impl<B: HardwareBackend> FanEngine<B> {
             .map(|c| c.id.clone())
             .filter(|id| !owned.contains(id) && !self.identifying(id))
             .collect();
-        for id in unowned { self.hw.release_control(&id); }
+        for id in unowned {
+            self.hw.release_control(&id);
+        }
         self.hw.commit();
         self.landed(driven, level)
     }
@@ -537,15 +539,16 @@ impl<B: HardwareBackend> FanEngine<B> {
     /// temperature: nothing cools more, so nothing needs a guard.
     fn drive_all_full(&mut self) -> HashSet<String> {
         let ids: Vec<String> = self.hw.controls().iter().map(|c| c.id.clone()).filter(|id| self.usable(id)).collect();
-        for id in &ids { self.hw.set_control(id, 100.0); }
+        for id in &ids {
+            self.hw.set_control(id, 100.0);
+        }
         self.hw.commit();
         self.landed(ids, 100.0)
     }
 
     /// The controls that took `level`; the others go back to the firmware.
     fn landed(&mut self, ids: Vec<String>, level: f64) -> HashSet<String> {
-        let (ok, failed): (Vec<_>, Vec<_>) =
-            ids.into_iter().partition(|id| self.hw.control_write_succeeded(id));
+        let (ok, failed): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| self.hw.control_write_succeeded(id));
         // At 0 % a GPU's fans belong to its driver: that is no refusal.
         let failed: Vec<String> = failed.into_iter().filter(|id| !self.with_its_driver(id, level)).collect();
         for id in &ok {
@@ -581,7 +584,9 @@ impl<B: HardwareBackend> FanEngine<B> {
     fn release_all_controls(&mut self) {
         let mut ids: HashSet<String> = self.hw.controls().iter().map(|c| c.id.clone()).collect();
         ids.extend(self.owned_controls());
-        for id in ids { self.hw.release_control(&id); }
+        for id in ids {
+            self.hw.release_control(&id);
+        }
         self.hw.commit();
     }
 
@@ -601,7 +606,9 @@ impl<B: HardwareBackend> FanEngine<B> {
         self.applying = false;
         self.over = Override::None;
         self.identify = None;
-        for c in &mut self.controllers { c.rest(); }
+        for c in &mut self.controllers {
+            c.rest();
+        }
         self.release_all_controls();
     }
 
@@ -691,12 +698,13 @@ impl<B: HardwareBackend> FanEngine<B> {
         let works = p.heat_guard_enabled && self.applying && self.over == Override::None;
         let (cpu, gpu) = (works && self.cpu_guard.active(), works && self.gpu_guard.active());
         let was = std::mem::replace(&mut self.guarding, (cpu, gpu));
-        for (part, was, is, die) in
-            [("CPU", was.0, cpu, self.dies.cpu), ("GPU", was.1, gpu, self.dies.gpu)]
-        {
+        for (part, was, is, die) in [("CPU", was.0, cpu, self.dies.cpu), ("GPU", was.1, gpu, self.dies.gpu)] {
             let temp = die.map_or(String::new(), |t| format!(" at {t:.0}°"));
             if is && !was {
-                let text = format!("heat guard on: the {part} stays hot{temp}; its fans run at {:.0}% or more", p.heat_guard_percent);
+                let text = format!(
+                    "heat guard on: the {part} stays hot{temp}; its fans run at {:.0}% or more",
+                    p.heat_guard_percent
+                );
                 self.notes.push((Kind::Guard, text));
             } else if was && works && !is {
                 // A pause or an override ends it too, and has its own entry.
@@ -763,7 +771,8 @@ impl<B: HardwareBackend> FanEngine<B> {
             let fans: Vec<String> = ch.control_ids.iter().filter(|id| self.usable(id)).cloned().collect();
             let drives = curves_drive && temp.is_some() && ch.enabled && !fans.is_empty();
             let cools = ch.heat_sources();
-            let part = highest([self.dies.cpu.filter(|_| cools.cpu), self.dies.gpu.filter(|_| cools.gpu)].into_iter().flatten());
+            let part =
+                highest([self.dies.cpu.filter(|_| cools.cpu), self.dies.gpu.filter(|_| cools.gpu)].into_iter().flatten());
             let decision = temp.map(|temp| {
                 let curve = FanCurve::new(&ch.points);
                 let mut d = self.controllers[i].step(now, temp, part, &curve, ch, &self.profile, drives);
@@ -843,8 +852,7 @@ impl<B: HardwareBackend> FanEngine<B> {
                 applied = true;
             }
 
-            let rpms: Vec<Option<f64>> =
-                ch.control_ids.iter().map(|id| self.hw.read_control_rpm(id)).collect();
+            let rpms: Vec<Option<f64>> = ch.control_ids.iter().map(|id| self.hw.read_control_rpm(id)).collect();
             let mut push = false;
             let stuck: Vec<bool> = ch
                 .control_ids
@@ -879,7 +887,9 @@ impl<B: HardwareBackend> FanEngine<B> {
             // again, once a minute, until it turns.
             if push && self.controllers[i].push_again(now) {
                 for id in &ch.control_ids {
-                    if let Some(h) = self.health.get_mut(id) { h.pushed(); }
+                    if let Some(h) = self.health.get_mut(id) {
+                        h.pushed();
+                    }
                 }
             }
             statuses.push(ChannelStatus {
@@ -1367,8 +1377,7 @@ mod tests {
     #[test]
     fn step_down_depth_reason_names_the_level_it_waits_for() {
         let mut p = profile();
-        p.channels[0].points =
-            vec![CurvePoint::new(20.0, 0.0), CurvePoint::new(50.0, 30.0), CurvePoint::new(60.0, 60.0)];
+        p.channels[0].points = vec![CurvePoint::new(20.0, 0.0), CurvePoint::new(50.0, 30.0), CurvePoint::new(60.0, 60.0)];
         p.channels[0].averaging_seconds = 2.0;
         p.channels[0].slew_up_percent_per_sec = 100.0;
         p.channels[0].step_down_steps = 2;
@@ -1404,8 +1413,7 @@ mod tests {
         let mut p = profile();
         p.stop_probe_enabled = true;
         p.stop_probe_run_seconds = 10.0;
-        p.channels[0].points =
-            vec![CurvePoint::new(20.0, 0.0), CurvePoint::new(50.0, 30.0), CurvePoint::new(60.0, 60.0)];
+        p.channels[0].points = vec![CurvePoint::new(20.0, 0.0), CurvePoint::new(50.0, 30.0), CurvePoint::new(60.0, 60.0)];
         p.channels[0].averaging_seconds = 2.0;
         p.channels[0].slew_up_percent_per_sec = 100.0;
         p.channels[0].step_down_steps = 2;

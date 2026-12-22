@@ -221,7 +221,11 @@ fn change_override(shared: &Shared, change: Change) -> Ack {
                 // Decided under the lock, so two quick clicks are two changes.
                 let on = on.unwrap_or(!engine.fans_stopped());
                 engine.set_fans_stopped(on);
-                if on { "fans stopped by hand".into() } else { "fan stop off".into() }
+                if on {
+                    "fans stopped by hand".into()
+                } else {
+                    "fan stop off".into()
+                }
             }
         };
         let state = Overrides {

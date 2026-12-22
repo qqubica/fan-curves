@@ -45,7 +45,8 @@ impl Link {
                         let ack = carry(&mut line, &request).unwrap_or_else(|_| Ack::failed("the daemon does not answer"));
                         also(News::Ack(Box::new(request), ack));
                     }
-                    Order::StartDaemon => {
+                    Order::StartDaemon =>
+                    {
                         #[cfg(windows)]
                         if let Err(e) = fan_core::client::start_daemon() {
                             also(News::Trouble(format!("The daemon does not start: {e}")));

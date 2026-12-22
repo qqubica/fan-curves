@@ -51,9 +51,8 @@ impl CpuClock {
             return None;
         }
         let mut clock = Self { query, performance: std::ptr::null_mut(), frequency: std::ptr::null_mut(), ghz: None };
-        let add = |path: &str, counter: &mut Handle| unsafe {
-            PdhAddEnglishCounterW(query, wide(path).as_ptr(), 0, counter) == 0
-        };
+        let add =
+            |path: &str, counter: &mut Handle| unsafe { PdhAddEnglishCounterW(query, wide(path).as_ptr(), 0, counter) == 0 };
         if !add(r"\Processor Information(_Total)\% Processor Performance", &mut clock.performance)
             || !add(r"\Processor Information(_Total)\Processor Frequency", &mut clock.frequency)
         {
