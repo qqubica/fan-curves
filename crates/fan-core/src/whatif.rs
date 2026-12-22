@@ -16,11 +16,13 @@
 //! itself.
 
 use crate::controller::ChannelController;
-use crate::cooling::{Cooling, AMBIENT_C};
+use crate::cooling::{Airs, Cooling, AMBIENT_C};
 use crate::curve::{CurvePoint, FanCurve};
+use crate::filter::countable;
 use crate::profile::{ChannelConfig, Profile};
 use crate::proto::ControlInfo;
 use crate::store::{col, Series};
+use crate::threads;
 
 /// Temperature and fans of one channel over time, as recorded.
 #[derive(Debug, Clone, Default)]
@@ -65,14 +67,12 @@ impl Recorded {
     /// A channel's past from the history, and how well its fans cool. None
     /// when it is not recorded.
     pub fn read(s: &Series, profile: &Profile, channel: usize, controls: &[ControlInfo]) -> Option<(Self, Cooling)> {
-        // The fastest fan stands for all of them.
-        let fastest = |ch: &ChannelConfig| {
-            let mut rpm = vec![f32::NAN; s.len()];
-            for c in ch.control_ids.iter().filter_map(|id| s.column(&col::rpm(id))) {
-                rpm.iter_mut().zip(c).for_each(|(all, one)| *all = all.max(*one));
-            }
-            rpm
-        };
+        Self::with_fans(&Blowing::read(s, profile, controls), s, profile, channel)
+    }
+
+    /// The same, when several channels are asked for: `blowing` is one for all
+    /// of them.
+    pub fn with_fans(blowing: &Blowing, s: &Series, profile: &Profile, channel: usize) -> Option<(Self, Cooling)> {
         let ch = profile.channels.get(channel)?;
         // The sensors as they are assigned NOW; what the channel saw at the
         // time stands in where they were not recorded.
@@ -83,19 +83,55 @@ impl Recorded {
         if let Some(raw) = s.column(&col::channel(channel, "raw")) {
             temp.iter_mut().zip(raw).filter(|(t, _)| t.is_nan()).for_each(|(t, raw)| *t = *raw);
         }
-        let rec = Self::new(s.t.clone(), temp, &s.duty(channel)?, &fastest(ch), min_percent(ch, controls));
-        let others: Vec<Vec<f32>> = profile
+        let own = blowing.channels.get(channel)?.as_ref()?;
+        let hands_off = hands_off(&s.t, &s.duty(channel)?, &own.share);
+        let rec = Self { t: s.t.clone(), temp, share: own.share.clone(), hands_off, fans: own.fans.clone() };
+        let others: Vec<&[f32]> = profile
             .channels
             .iter()
+            .zip(&blowing.channels)
             .enumerate()
-            .filter(|(i, other)| *i != channel && !other.control_ids.is_empty())
-            .filter_map(|(i, other)| {
-                let (out, rpm) = (s.duty(i)?, fastest(other));
-                Some(FanMap::measure(&s.t, &out, &rpm, min_percent(other, controls)).shares(&out, &rpm))
-            })
+            .filter(|(i, (other, _))| *i != channel && !other.control_ids.is_empty())
+            .filter_map(|(_, (_, blows))| Some(&blows.as_ref()?.air[..]))
             .collect();
         let cooling = Cooling::fit(&rec, &others);
         Some((rec, cooling))
+    }
+}
+
+/// What the fans of every channel did. The cooling of one channel is told apart
+/// from that of all others, so each of them needs all.
+pub struct Blowing {
+    /// None for a channel that is not recorded.
+    channels: Vec<Option<Blows>>,
+}
+
+struct Blows {
+    fans: FanMap,
+    /// See [`Recorded::share`].
+    share: Vec<f32>,
+    /// The air that they moved.
+    air: Vec<f32>,
+}
+
+impl Blowing {
+    /// The columns "out", "on" and the speed of every fan must be there.
+    pub fn read(s: &Series, profile: &Profile, controls: &[ControlInfo]) -> Self {
+        let blows = |(i, ch): &(usize, &ChannelConfig)| {
+            let duty = s.duty(*i)?;
+            // The fastest fan stands for all of them.
+            let mut rpm = vec![f32::NAN; s.len()];
+            for c in ch.control_ids.iter().filter_map(|id| s.column(&col::rpm(id))) {
+                rpm.iter_mut().zip(c).for_each(|(all, one)| *all = all.max(*one));
+            }
+            let fans = FanMap::measure(&s.t, &duty, &rpm, min_percent(ch, controls));
+            let share = fans.shares(&duty, &rpm);
+            let mut airs = Airs::new();
+            let air = share.iter().map(|s| airs.of(*s)).collect();
+            Some(Blows { fans, share, air })
+        };
+        let channels: Vec<(usize, &ChannelConfig)> = profile.channels.iter().enumerate().collect();
+        Self { channels: threads::each(&channels, blows) }
     }
 }
 
@@ -103,23 +139,22 @@ impl Recorded {
 /// What the driver did then is known from the real stop beside it.
 fn hands_off(t: &[f64], out: &[f32], share: &[f32]) -> Vec<f32> {
     const NEAR: f64 = 60.0;
-    let mut known = vec![(f64::MAX, 0.0); t.len()]; // how far away, and the speed
-    let mut pass = |order: &mut dyn Iterator<Item = usize>| {
-        let mut last: Option<usize> = None;
-        for i in order {
-            if out[i] <= 0.01 {
-                last = Some(i);
-            }
-            if let Some((away, k)) = last.map(|k| ((t[i] - t[k]).abs(), k)).filter(|(away, _)| *away <= NEAR) {
-                if away < known[i].0 {
-                    known[i] = (away, share[k]);
-                }
-            }
+    let stopped = |i: usize| out[i] <= 0.01;
+    let (mut before, mut after) = (None, 0);
+    let nearest = |i: usize| {
+        if stopped(i) {
+            before = Some(i);
         }
+        while after < t.len() && (after < i || !stopped(after)) {
+            after += 1;
+        }
+        let away = |k: &usize| (t[i] - t[*k]).abs();
+        let sides = [before, (after < t.len()).then_some(after)];
+        // Of two that are as far away, the first.
+        let k = sides.into_iter().flatten().filter(|k| away(k) <= NEAR).min_by(|a, b| away(a).total_cmp(&away(b)));
+        k.map_or(0.0, |k| share[k])
     };
-    pass(&mut (0..t.len()));
-    pass(&mut (0..t.len()).rev());
-    known.into_iter().map(|(_, share)| share).collect()
+    (0..t.len()).map(nearest).collect()
 }
 
 /// The slowest speed that a channel's fans can hold.
@@ -263,12 +298,29 @@ const GAP_SECONDS: f64 = 60.0;
 /// Run the channel's settings over the record.
 pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profile) -> Replay {
     let n = rec.t.len();
-    let mut out = Replay {
-        temp: Vec::with_capacity(n),
-        average: Vec::with_capacity(n),
-        out: Vec::with_capacity(n),
-        stats: Stats::default(),
-    };
+    let (mut temp, mut average, mut out) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    let stats = run(rec, cooling, ch, app, |now| {
+        temp.push(now[0]);
+        average.push(now[1]);
+        out.push(now[2]);
+    });
+    Replay { temp, average, out, stats }
+}
+
+/// What such a run comes to, without the run itself.
+fn outcome(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profile) -> Stats {
+    run(rec, cooling, ch, app, |_| ())
+}
+
+/// `tell` gets the temperature, the rolling average and the duty of every
+/// moment.
+fn run(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profile, mut tell: impl FnMut([f32; 3])) -> Stats {
+    let n = rec.t.len();
+    let mut stats = Stats::default();
+    let mut averages: Vec<f32> = Vec::with_capacity(n);
+    let mut airs = Airs::new();
+    // The duty stays the same for minutes, and so does its speed.
+    let (mut duty, mut speed_there) = (0.0, 0.0);
     let curve = FanCurve::new(&ch.points);
     let mut controller = ChannelController::default();
     let mut deviation = 0.0;
@@ -290,12 +342,12 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
             before = None;
         }
         if recorded.is_nan() {
-            out.temp.push(f32::NAN);
-            out.average.push(f32::NAN);
-            out.out.push(f32::NAN);
+            tell([f32::NAN; 3]);
             continue;
         }
-        let temp = recorded + deviation;
+        // What no sensor has measured gets a value that the averaging can follow
+        // quickly.
+        let temp = countable(recorded + deviation);
         let d = controller.step(t, temp, None, &curve, ch, app, true);
         let turning = before.as_ref().is_some_and(|b| b.share > 0.0);
         // A GPU driver that gets running fans back may keep them on, and the
@@ -303,7 +355,10 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
         // counts here only where the record shows just that.
         let driver_started = i > 0 && rec.share[i - 1] <= 0.0 && rec.hands_off[i] > 0.0;
         let share = if d.output > 0.01 {
-            rec.fans.share(d.output)
+            if d.output != duty {
+                (duty, speed_there) = (d.output, rec.fans.share(d.output));
+            }
+            speed_there
         } else if rec.fans.min_percent > 0.0 && temp >= DRIVER_RUNS_C {
             rec.fans.share(rec.fans.min_percent).max(rec.hands_off[i].into())
         } else if turning || driver_started || before.is_none() {
@@ -311,9 +366,10 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
         } else {
             0.0
         };
-        out.temp.push(temp as f32);
-        out.average.push(d.average as f32);
-        out.out.push(d.output as f32);
+        tell([temp as f32, d.average as f32, d.output as f32]);
+        if !d.average.is_nan() {
+            averages.push(d.average as f32);
+        }
         if let Some(b) = &before {
             seconds += dt;
             if b.share <= 0.0 {
@@ -321,26 +377,27 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
             } else {
                 duty_seconds += b.speed * dt
             }
-            out.stats.starts += u32::from(b.share <= 0.0 && share > 0.0);
-            out.stats.changes += u32::from((b.target - d.target).abs() > 0.5);
+            stats.starts += u32::from(b.share <= 0.0 && share > 0.0);
+            stats.changes += u32::from((b.target - d.target).abs() > 0.5);
         }
         let speed = if share > 0.0 { d.output.max(rec.fans.min_percent) } else { 0.0 };
         before = Some(Before { t, speed, target: d.target, share });
 
         let next = rec.t.get(i + 1).map_or(0.0, |next| (next - t).min(10.0));
-        let was = cooling.rate(f64::from(rec.share[i]));
-        let is = cooling.rate(share);
+        let was = cooling.rate_in(airs.of(rec.share[i]));
+        let is = cooling.rate_in(airs.of(share as f32));
         deviation += next * ((was - is) * (recorded - AMBIENT_C).max(0.0) - is * deviation);
     }
-    let mut averages: Vec<f32> = out.average.iter().copied().filter(|v| !v.is_nan()).collect();
-    averages.sort_by(f32::total_cmp);
-    let at = |q: f64| averages.get((q * averages.len().saturating_sub(1) as f64) as usize).map_or(0.0, |v| f64::from(*v));
-    out.stats.hours = seconds / 3600.0;
-    out.stats.silent = if seconds > 0.0 { silent / seconds } else { 0.0 };
-    out.stats.mean_running = if seconds > silent { duty_seconds / (seconds - silent) } else { 0.0 };
-    out.stats.peak_c = at(1.0);
-    out.stats.p99_c = at(0.99);
-    out
+    stats.hours = seconds / 3600.0;
+    stats.silent = if seconds > 0.0 { silent / seconds } else { 0.0 };
+    stats.mean_running = if seconds > silent { duty_seconds / (seconds - silent) } else { 0.0 };
+    if !averages.is_empty() {
+        let at = (0.99 * (averages.len() - 1) as f64) as usize;
+        let (_, p99, above) = averages.select_nth_unstable_by(at, f32::total_cmp);
+        stats.p99_c = f64::from(*p99);
+        stats.peak_c = f64::from(above.iter().copied().max_by(f32::total_cmp).unwrap_or(*p99));
+    }
+    stats
 }
 
 /// A calmer version of a channel whose fans start too often, with what it
@@ -383,23 +440,26 @@ pub fn first_step_at(points: &[CurvePoint], app: &Profile, to_c: f64) -> Vec<Cur
 /// any that does not.
 pub fn calmer(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profile) -> Option<Calmer> {
     let from_c = ch.points.iter().find(|p| app.turns(p.percent))?.temp_c;
-    let now = replay(rec, cooling, ch, app).stats;
+    let now = outcome(rec, cooling, ch, app);
     if now.starts_per_day() < MANY_STARTS_PER_DAY {
         return None;
     }
     let calm = Profile { calm_stops_enabled: true, channels: Vec::new(), names: Default::default(), ..app.clone() };
+    let places: Vec<f64> = std::iter::successors(Some(from_c), |to_c| Some(to_c.floor() + 2.0))
+        .take_while(|to_c| *to_c <= CALM_LIMIT_C.max(from_c))
+        .collect();
+    let outcomes = threads::each(&places, |to_c| {
+        let trial = ChannelConfig { points: first_step_at(&ch.points, app, *to_c), ..ch.clone() };
+        outcome(rec, cooling, &trial, &calm)
+    });
     let mut best: Option<((bool, f64), Calmer)> = None;
-    let mut to_c = from_c;
-    while to_c <= CALM_LIMIT_C.max(from_c) {
-        let trial = ChannelConfig { points: first_step_at(&ch.points, app, to_c), ..ch.clone() };
-        let then = replay(rec, cooling, &trial, &calm).stats;
+    for (to_c, then) in places.into_iter().zip(outcomes) {
         // A small change is better than a large one that gains little more.
         let louder = then.silent < now.silent - 0.02;
         let score = (louder, then.starts_per_day() / 24.0 + 0.03 * (to_c - from_c));
         if best.as_ref().is_none_or(|(s, _)| score < *s) {
             best = Some((score, Calmer { from_c, to_c, calm_stops: !app.calm_stops_enabled, now, then }));
         }
-        to_c = to_c.floor() + 2.0;
     }
     best.map(|(_, c)| c).filter(|c| c.then.starts * 2 <= c.now.starts)
 }

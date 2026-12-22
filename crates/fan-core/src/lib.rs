@@ -32,6 +32,7 @@ pub mod rng;
 pub mod sim;
 pub mod start;
 pub mod store;
+pub mod threads;
 pub mod whatif;
 
 pub use backend::{ControlTruth, HardwareBackend, HwControl, HwSensor, SensorKind, SensorRole};

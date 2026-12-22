@@ -14,7 +14,8 @@ use crate::journal::minutes;
 use crate::profile::{ChannelConfig, Profile};
 use crate::proto::{ControlInfo, SensorInfo};
 use crate::store::{col, Series};
-use crate::whatif::{self, Recorded, Stats};
+use crate::threads;
+use crate::whatif::{self, Blowing, Recorded, Stats};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Weight {
@@ -72,30 +73,51 @@ const HOT_C: f32 = 85.0;
 /// A sensor this far below the die does not follow it.
 const BLIND_C: f32 = 20.0;
 
-/// `load` reads the named columns of the recorded days.
+/// `load` reads the named columns of the recorded days. It is asked once, for
+/// everything.
 pub fn checkup(facts: &Facts, load: &dyn Fn(&[String]) -> Series) -> Vec<Finding> {
-    let mut out = Vec::new();
-    for (i, ch) in facts.profile.channels.iter().enumerate() {
-        if ch.control_ids.is_empty() || !ch.enabled {
-            continue;
-        }
-        let c = Channel::load(facts, i, ch, load);
+    let channels: Vec<(usize, &ChannelConfig)> =
+        facts.profile.channels.iter().enumerate().filter(|(_, ch)| !ch.control_ids.is_empty() && ch.enabled).collect();
+    let mut names: Vec<String> = [SensorRole::CpuDie, SensorRole::GpuDie]
+        .into_iter()
+        .filter_map(|role| die(facts, role))
+        .map(|id| col::temp(&id))
+        .chain(channels.iter().flat_map(|(i, _)| Recorded::columns(facts.profile, *i)))
+        .chain(channels.iter().map(|(i, _)| col::channel(*i, "avg")))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let record = load(&names);
+    let hours = record.t.windows(2).map(|w| w[1] - w[0]).filter(|d| (0.0..60.0).contains(d)).sum::<f64>() / 3600.0;
+    let days = record.t.last().zip(record.t.first()).map_or(0.0, |(b, a)| (b - a) / 86_400.0);
+    let blowing = (hours >= LEAST_HOURS).then(|| Blowing::read(&record, facts.profile, facts.controls));
+    let of_a_channel = |(index, ch): &(usize, &ChannelConfig)| {
+        let min_percent = whatif::min_percent(ch, facts.controls);
+        let (index, duty) = (*index, record.duty(*index));
+        let c = Channel { facts, index, ch, duty, record: &record, blowing: blowing.as_ref(), hours, days, min_percent };
         let blind = c.blind();
         // Steps that never came are the same finding once more then.
         let far = if blind.is_none() { c.steps_out_of_reach() } else { None };
-        out.extend(blind);
-        out.extend(c.starts_too_often());
-        out.extend(c.fails_to_start());
-        out.extend(c.nothing_connected());
-        out.extend(far);
-        out.extend(c.steps_below_minimum());
-        out.extend(c.driver_keeps_on());
-    }
-    out.extend(hot_without_guard(facts, load));
+        let found = [
+            blind,
+            c.starts_too_often(),
+            c.fails_to_start(),
+            c.nothing_connected(),
+            far,
+            c.steps_below_minimum(),
+            c.driver_keeps_on(),
+        ];
+        found.into_iter().flatten().collect::<Vec<_>>()
+    };
+    let mut out: Vec<Finding> = threads::each(&channels, of_a_channel).into_iter().flatten().collect();
+    out.extend(hot_without_guard(facts, &record));
     out.extend(nobody_drives(facts));
     out.sort_by_key(|f| f.weight);
     out
 }
+
+/// Less record than this tells nothing about how often fans start.
+const LEAST_HOURS: f64 = 12.0;
 
 fn name<'a>(facts: &'a Facts, id: &'a str) -> &'a str {
     let given = facts.profile.names.get(id).map(String::as_str);
@@ -112,27 +134,18 @@ struct Channel<'a> {
     facts: &'a Facts<'a>,
     index: usize,
     ch: &'a ChannelConfig,
-    record: Series,
+    record: &'a Series,
     /// What the fans were told; NaN while the BIOS had them.
     duty: Option<Vec<f32>>,
+    /// None when too little is recorded.
+    blowing: Option<&'a Blowing>,
     /// Hours that are recorded, and the days from the first to the last.
     hours: f64,
     days: f64,
     min_percent: f64,
 }
 
-impl<'a> Channel<'a> {
-    fn load(facts: &'a Facts, index: usize, ch: &'a ChannelConfig, load: &dyn Fn(&[String]) -> Series) -> Self {
-        let mut names = Recorded::columns(facts.profile, index);
-        names.push(col::channel(index, "avg"));
-        names.extend(die(facts, SensorRole::CpuDie).map(|id| col::temp(&id)));
-        let record = load(&names);
-        let hours = record.t.windows(2).map(|w| w[1] - w[0]).filter(|d| (0.0..60.0).contains(d)).sum::<f64>() / 3600.0;
-        let min_percent = whatif::min_percent(ch, facts.controls);
-        let days = record.t.last().zip(record.t.first()).map_or(0.0, |(b, a)| (b - a) / 86_400.0);
-        Self { facts, index, ch, duty: record.duty(index), record, hours, days, min_percent }
-    }
-
+impl Channel<'_> {
     fn column(&self, what: &str) -> Option<&[f32]> {
         self.record.column(&col::channel(self.index, what))
     }
@@ -199,11 +212,8 @@ impl<'a> Channel<'a> {
     }
 
     fn starts_too_often(&self) -> Option<Finding> {
-        if self.hours < 12.0 {
-            return None;
-        }
         let app = self.facts.profile;
-        let (rec, cooling) = Recorded::read(&self.record, app, self.index, self.facts.controls)?;
+        let (rec, cooling) = Recorded::with_fans(self.blowing?, self.record, app, self.index)?;
         // Without a measurement every number here would be a guess.
         let c = Some(cooling).filter(|c| c.measured).and_then(|c| whatif::calmer(&rec, &c, self.ch, app))?;
         let moves = c.to_c > c.from_c;
@@ -452,7 +462,7 @@ fn days(days: f64) -> String {
 }
 
 /// The die was hot for a while and nothing would have stepped in.
-fn hot_without_guard(facts: &Facts, load: &dyn Fn(&[String]) -> Series) -> Option<Finding> {
+fn hot_without_guard(facts: &Facts, record: &Series) -> Option<Finding> {
     let p = facts.profile;
     if p.heat_guard_enabled {
         return None;
@@ -461,7 +471,6 @@ fn hot_without_guard(facts: &Facts, load: &dyn Fn(&[String]) -> Series) -> Optio
     for (part, role) in [("CPU", SensorRole::CpuDie), ("GPU", SensorRole::GpuDie)] {
         let Some(id) = die(facts, role) else { continue };
         let name = col::temp(&id);
-        let record = load(std::slice::from_ref(&name));
         let limit = p.heat_guard_temp_c as f32;
         let hot: f64 = record.column(&name).map_or(0.0, |v| {
             record.t.windows(2).zip(v).filter(|(_, v)| **v >= limit).map(|(w, _)| (w[1] - w[0]).min(5.0)).sum()

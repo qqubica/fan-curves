@@ -44,6 +44,32 @@ fn air(share: f32) -> f32 {
     share.max(0.0).powf(AIR_EXPONENT)
 }
 
+/// [`air`] for speeds that come again and again: a week of record has a few
+/// hundred different ones, and the power is dear.
+#[derive(Clone)]
+pub(crate) struct Airs {
+    /// The bits of a speed, and its air. What two speeds would share belongs
+    /// to the one that came last.
+    known: [(u32, f32); 1 << Self::BITS],
+}
+
+impl Airs {
+    const BITS: u32 = 9;
+
+    pub fn new() -> Self {
+        Self { known: [(0f32.to_bits(), air(0.0)); 1 << Self::BITS] }
+    }
+
+    pub fn of(&mut self, share: f32) -> f32 {
+        let bits = share.to_bits();
+        let place = &mut self.known[(bits.wrapping_mul(0x9e37_79b1) >> (32 - Self::BITS)) as usize];
+        if place.0 != bits {
+            *place = (bits, air(share));
+        }
+        place.1
+    }
+}
+
 impl Default for Cooling {
     /// A typical graphics card.
     fn default() -> Self {
@@ -53,19 +79,25 @@ impl Default for Cooling {
 
 impl Cooling {
     pub fn rate(&self, share: f64) -> f64 {
-        self.passive + self.full * f64::from(air(share as f32))
+        self.rate_in(air(share as f32))
     }
 
-    /// Measure from the record. `others`: the speeds of the other channels'
-    /// fans at the same moments, as a share of full speed.
-    pub fn fit(rec: &Recorded, others: &[Vec<f32>]) -> Self {
-        let blows = |share: &Vec<f32>| share.iter().map(|s| air(*s)).collect::<Vec<f32>>();
-        let air: Vec<Vec<f32>> = std::iter::once(&rec.share).chain(others).map(blows).collect();
-        let changes = moments(rec, &air[..1]).iter().filter(|m| m.steps[0].abs() >= STEP).count();
-        let moments = moments(rec, &air);
-        let alone = |m: &&Moment| m.steps[0].abs() >= STEP && m.steps[1..].iter().all(|s| s.abs() < STEP);
-        let up = moments.iter().filter(alone).filter(|m| m.steps[0] > 0.0).count();
-        let down = moments.iter().filter(alone).count() - up;
+    /// The same, for the air that the fans move.
+    pub(crate) fn rate_in(&self, air: f32) -> f64 {
+        self.passive + self.full * f64::from(air)
+    }
+
+    /// Measure from the record. `others`: the air that the fans of the other
+    /// channels moved at the same moments.
+    pub fn fit(rec: &Recorded, others: &[&[f32]]) -> Self {
+        let mut airs = Airs::new();
+        let own: Vec<f32> = rec.share.iter().map(|s| airs.of(*s)).collect();
+        let air: Vec<&[f32]> = std::iter::once(&own[..]).chain(others.iter().copied()).collect();
+        let changes = moments(rec, &air[..1], |step| step.abs() >= STEP).count();
+        let moments = moments(rec, &air, |_| true);
+        let alone = |steps: &&[f64]| steps[0].abs() >= STEP && steps[1..].iter().all(|s| s.abs() < STEP);
+        let up = moments.steps().filter(alone).filter(|steps| steps[0] > 0.0).count();
+        let down = moments.steps().filter(alone).count() - up;
         if changes >= 20 && (up + down) * 10 < changes {
             // Nearly every time, the fans of another channel changed too. The
             // few times that they did not are special and prove nothing. So
@@ -75,28 +107,45 @@ impl Cooling {
         if up < 5 || down < 5 {
             return Self::default();
         }
-        let work = regress(&moments, air.len());
+        let work = regress(&moments);
         let passive = passive_rate(rec, &air, &work).unwrap_or(Self::default().passive);
         Self { passive: passive.clamp(3e-4, 1e-2), full: work[0].clamp(0.0, 0.15), measured: true }
     }
 }
 
-/// A moment at which fans changed their speed, or one of the control group.
-struct Moment {
-    /// How much more air each channel moves after it.
+/// Moments at which fans changed their speed, and the control group.
+struct Moments {
+    channels: usize,
+    /// How much more air each channel moves after a moment: `channels` numbers
+    /// for each.
     steps: Vec<f64>,
-    /// How much warmer the part is than the air around it.
-    above: f64,
-    /// Slope of the temperature before it, in degrees per 100 s.
-    slope: f64,
-    /// By how much the slope, in degrees per second, is less after it.
-    bend: f64,
+    /// One row of the regression for each, `channels + 2` numbers: the step of
+    /// each channel times how much warmer the part is than the air around it,
+    /// the slope of the temperature before the moment (in degrees per 100 s),
+    /// and by how much the slope (in degrees per second) is less after it.
+    rows: Vec<f64>,
 }
 
-fn moments(rec: &Recorded, air: &[Vec<f32>]) -> Vec<Moment> {
+impl Moments {
+    fn count(&self) -> usize {
+        self.rows.len() / (self.channels + 2)
+    }
+
+    fn steps(&self) -> impl Iterator<Item = &[f64]> {
+        self.steps.chunks_exact(self.channels)
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &[f64]> {
+        self.rows.chunks_exact(self.channels + 2)
+    }
+}
+
+/// `counts` looks at the step of the first channel, and saves the work for a
+/// moment that nobody asks for.
+fn moments(rec: &Recorded, air: &[&[f32]], counts: impl Fn(f64) -> bool) -> Moments {
     let n = rec.t.len();
     let moved = |i: usize, by: f32| air.iter().any(|a| (a[i] - a[i - 1]).abs() > by);
-    let mut out = Vec::new();
+    let mut out = Moments { channels: air.len(), steps: Vec::new(), rows: Vec::new() };
     let mut next_control = f64::MIN;
     let mut i = 1;
     while i < n {
@@ -112,24 +161,66 @@ fn moments(rec: &Recorded, air: &[Vec<f32>]) -> Vec<Moment> {
         } else {
             next_control = rec.t[i] + AROUND;
         }
-        out.extend(moment(rec, air, rec.t[i], rec.t[last]));
+        let known = out.steps.len();
+        if moment(rec, air, i, last, &counts, &mut out).is_none() {
+            out.steps.truncate(known);
+        }
         i = last + 1;
     }
     out
 }
 
-fn moment(rec: &Recorded, air: &[Vec<f32>], from: f64, to: f64) -> Option<Moment> {
-    let before = window(&rec.t, from - AROUND, from - 2.0);
-    let after = window(&rec.t, to + 4.0, to + 4.0 + AROUND);
-    let steps = air.iter().map(|a| Some(steady(&a[after.clone()])? - steady(&a[before.clone()])?)).collect::<Option<_>>()?;
+/// Add the moment from `first` to `last`. None when it says nothing; its steps
+/// may be in `out` already then.
+fn moment(
+    rec: &Recorded,
+    air: &[&[f32]],
+    first: usize,
+    last: usize,
+    counts: &impl Fn(f64) -> bool,
+    out: &mut Moments,
+) -> Option<()> {
+    let (from, to) = (rec.t[first], rec.t[last]);
+    let before = window(&rec.t, first, from - AROUND, from - 2.0);
+    let after = window(&rec.t, last, to + 4.0, to + 4.0 + AROUND);
+    let known = out.steps.len();
+    for a in air {
+        out.steps.push(steady(&a[after.clone()])? - steady(&a[before.clone()])?);
+        if !counts(out.steps[known]) {
+            return None;
+        }
+    }
     let ((slope, was), (then, is)) = (trend(rec, before)?, trend(rec, after)?);
     let above = (was + is) / 2.0 - AMBIENT_C;
     // A jump is the load, whatever the fans did.
-    (above > 4.0 && (is - was).abs() < 8.0).then_some(Moment { steps, above, slope: slope * 100.0, bend: slope - then })
+    if above <= 4.0 || (is - was).abs() >= 8.0 {
+        return None;
+    }
+    out.rows.extend(out.steps[known..].iter().map(|step| step * above));
+    out.rows.extend([slope * 100.0, slope - then]);
+    Some(())
 }
 
-fn window(t: &[f64], from: f64, to: f64) -> Range<usize> {
-    t.partition_point(|x| *x < from)..t.partition_point(|x| *x <= to)
+/// The ticks between two times that are close to the tick `near`.
+fn window(t: &[f64], near: usize, from: f64, to: f64) -> Range<usize> {
+    place(t, near, |x| x < from)..place(t, near, |x| x <= to)
+}
+
+/// `partition_point` for a place that is close to `near`: a search in the whole
+/// week jumps through all of its memory.
+fn place(t: &[f64], near: usize, before: impl Fn(f64) -> bool) -> usize {
+    let (mut low, mut high, mut step) = (near, near, 32);
+    while low > 0 && !before(t[low - 1]) {
+        high = low - 1;
+        low = low.saturating_sub(step);
+        step *= 2;
+    }
+    while high < t.len() && before(t[high]) {
+        low = high + 1;
+        high = (high + step).min(t.len());
+        step *= 2;
+    }
+    low + t[low..high].partition_point(|x| before(*x))
 }
 
 /// The level of a stretch at which the fans hold one speed; None when they do
@@ -163,26 +254,30 @@ fn trend(rec: &Recorded, r: Range<usize>) -> Option<(f64, f64)> {
 /// the bend of the slope, from the air of every channel and the slope before.
 /// Moments that do not fit (the load changed just then) are left out, round
 /// after round.
-fn regress(moments: &[Moment], channels: usize) -> Vec<f64> {
-    let known = |m: &Moment, k: usize| if k < channels { m.steps[k] * m.above } else { m.slope };
-    let mut fits = vec![true; moments.len()];
+fn regress(moments: &Moments) -> Vec<f64> {
+    let known = moments.channels + 1;
+    let changes: Vec<bool> = moments.steps().map(|steps| steps.iter().any(|s| s.abs() >= STEP)).collect();
+    let mut fits = vec![true; moments.count()];
+    let (mut misses, mut usual) = (Vec::new(), Vec::new());
     let mut x = Vec::new();
     for _ in 0..12 {
-        let mut eq = vec![vec![0.0; channels + 2]; channels + 1];
-        for (m, _) in moments.iter().zip(&fits).filter(|(_, fits)| **fits) {
-            for (a, row) in eq.iter_mut().enumerate() {
-                for (b, sum) in row.iter_mut().enumerate() {
-                    *sum += known(m, a) * if b <= channels { known(m, b) } else { m.bend };
+        let mut eq = vec![vec![0.0; known + 1]; known];
+        for (m, _) in moments.rows().zip(&fits).filter(|(_, fits)| **fits) {
+            for (a, row) in m.iter().zip(&mut eq) {
+                for (b, sum) in m.iter().zip(row) {
+                    *sum += a * b;
                 }
             }
         }
         x = solve(eq);
-        let miss = |m: &Moment| (m.bend - x.iter().enumerate().map(|(k, x)| known(m, k) * x).sum::<f64>()).abs();
+        misses.clear();
+        misses.extend(moments.rows().map(|m| (m[known] - m.iter().zip(&x).map(|(m, x)| m * x).sum::<f64>()).abs()));
         // By the usual miss of the changes, not of the many quiet controls.
-        let mut usual: Vec<f64> = moments.iter().filter(|m| m.steps.iter().any(|s| s.abs() >= STEP)).map(miss).collect();
-        usual.sort_by(f64::total_cmp);
-        let limit = usual.get(usual.len() / 2).map_or(f64::MAX, |m| m * 3.0);
-        fits = moments.iter().map(|m| miss(m) <= limit).collect();
+        usual.clear();
+        usual.extend(misses.iter().zip(&changes).filter(|(_, changes)| **changes).map(|(miss, _)| *miss));
+        let middle = usual.len() / 2;
+        let limit = if usual.is_empty() { f64::MAX } else { *usual.select_nth_unstable_by(middle, f64::total_cmp).1 * 3.0 };
+        fits.iter_mut().zip(&misses).for_each(|(fits, miss)| *fits = *miss <= limit);
     }
     x
 }
@@ -207,7 +302,7 @@ fn solve(mut eq: Vec<Vec<f64>>) -> Vec<f64> {
 /// more slowly towards its own balance, and at the right rate the heat that
 /// must be behind this comes out constant. Rests in which the load kept quiet
 /// say the most, so each one is judged by its own scatter.
-fn passive_rate(rec: &Recorded, air: &[Vec<f32>], work: &[f64]) -> Option<f64> {
+fn passive_rate(rec: &Recorded, air: &[&[f32]], work: &[f64]) -> Option<f64> {
     let n = rec.t.len();
     // Per rest: how fast the part would warm without passive cooling, and how
     // much warmer it is than the air.
@@ -230,9 +325,9 @@ fn passive_rate(rec: &Recorded, air: &[Vec<f32>], work: &[f64]) -> Option<f64> {
         let mut rest = Vec::new();
         let mut at = rec.t[start] + 10.0 + AROUND;
         while at + AROUND < rec.t[i - 1] {
-            let r = window(&rec.t, at - AROUND, at + AROUND);
+            let r = window(&rec.t, start, at - AROUND, at + AROUND);
             if let Some((slope, mean)) = trend(rec, r.clone()) {
-                let of = |a: &Vec<f32>| a[r.clone()].iter().map(|a| f64::from(*a)).sum::<f64>() / r.len() as f64;
+                let of = |a: &[f32]| a[r.clone()].iter().map(|a| f64::from(*a)).sum::<f64>() / r.len() as f64;
                 let others: f64 = air.iter().zip(work).skip(1).map(|(a, w)| of(a) * w).sum();
                 rest.push((slope + others * (mean - AMBIENT_C), mean - AMBIENT_C));
             }
