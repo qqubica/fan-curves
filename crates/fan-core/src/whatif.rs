@@ -17,7 +17,7 @@
 
 use crate::controller::ChannelController;
 use crate::cooling::{Cooling, AMBIENT_C};
-use crate::curve::FanCurve;
+use crate::curve::{CurvePoint, FanCurve};
 use crate::profile::{ChannelConfig, Profile};
 use crate::proto::ControlInfo;
 use crate::store::{col, Series};
@@ -347,7 +347,6 @@ pub fn replay(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
 /// comes to.
 #[derive(Debug, Clone)]
 pub struct Calmer {
-    pub points: Vec<crate::CurvePoint>,
     /// The first step that runs the fans: where it is, and where it would be
     /// (the same when only the calm stops change something).
     pub from_c: f64,
@@ -364,40 +363,41 @@ pub const MANY_STARTS_PER_DAY: f64 = 40.0;
 /// touch, far from any limit of a CPU or GPU.
 const CALM_LIMIT_C: f64 = 54.0;
 
+/// A curve whose fans start at `to_c` and not before, at the speed that it asks
+/// there already. The running steps below are dropped; everything above stays.
+pub fn first_step_at(points: &[CurvePoint], app: &Profile, to_c: f64) -> Vec<CurvePoint> {
+    let there = FanCurve::new(points).evaluate(to_c);
+    let mut points = points.to_vec();
+    if app.turns(there) {
+        points.retain(|p| !app.turns(p.percent) || p.temp_c > to_c);
+        points.push(CurvePoint::new(to_c, there));
+        points.sort_by(|a, b| a.temp_c.total_cmp(&b.temp_c));
+    }
+    points
+}
+
 /// Look for the smallest change that ends most of the starts: the calm stops,
 /// and a first running step a few degrees higher. Steps that it passes are
 /// dropped; everything above stays as it is. Fewer starts must not be paid
 /// for with silence: a version that runs the fans more than now loses against
 /// any that does not.
 pub fn calmer(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profile) -> Option<Calmer> {
-    let snap = if app.zero_snap_enabled { app.zero_snap_percent } else { 0.0 };
-    let runs = |p: &crate::CurvePoint| p.percent > 0.01 && p.percent >= snap;
-    let first = ch.points.iter().position(runs)?;
-    let from_c = ch.points[first].temp_c;
+    let from_c = ch.points.iter().find(|p| app.turns(p.percent))?.temp_c;
     let now = replay(rec, cooling, ch, app).stats;
     if now.starts_per_day() < MANY_STARTS_PER_DAY {
         return None;
     }
     let calm = Profile { calm_stops_enabled: true, channels: Vec::new(), names: Default::default(), ..app.clone() };
-    let curve = FanCurve::new(&ch.points);
     let mut best: Option<((bool, f64), Calmer)> = None;
     let mut to_c = from_c;
     while to_c <= CALM_LIMIT_C.max(from_c) {
-        let mut points = ch.points.clone();
-        if to_c > from_c {
-            // The level that the old curve asks at the new place, so the fans
-            // start at the speed that this temperature deserves.
-            points.retain(|p| !(runs(p) && p.temp_c <= to_c));
-            points.push(crate::CurvePoint::new(to_c, curve.evaluate(to_c)));
-            points.sort_by(|a, b| a.temp_c.total_cmp(&b.temp_c));
-        }
-        let trial = ChannelConfig { points: points.clone(), ..ch.clone() };
+        let trial = ChannelConfig { points: first_step_at(&ch.points, app, to_c), ..ch.clone() };
         let then = replay(rec, cooling, &trial, &calm).stats;
         // A small change is better than a large one that gains little more.
         let louder = then.silent < now.silent - 0.02;
         let score = (louder, then.starts_per_day() / 24.0 + 0.03 * (to_c - from_c));
         if best.as_ref().is_none_or(|(s, _)| score < *s) {
-            best = Some((score, Calmer { points, from_c, to_c, calm_stops: !app.calm_stops_enabled, now, then }));
+            best = Some((score, Calmer { from_c, to_c, calm_stops: !app.calm_stops_enabled, now, then }));
         }
         to_c = to_c.floor() + 2.0;
     }
@@ -407,7 +407,6 @@ pub fn calmer(rec: &Recorded, cooling: &Cooling, ch: &ChannelConfig, app: &Profi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::curve::CurvePoint;
 
     /// A part that behaves exactly like the model, driven by a controller:
     /// what the recorder would have seen.
@@ -492,9 +491,10 @@ mod tests {
         assert!(c.then.starts * 2 <= c.now.starts);
         assert!(c.calm_stops);
         assert!(c.to_c >= 40.0 && c.to_c <= CALM_LIMIT_C);
-        assert_eq!(c.points.first(), Some(&CurvePoint::new(22.0, 0.0)));
-        assert_eq!(c.points.last(), Some(&CurvePoint::new(60.0, 40.0)));
-        assert!(c.points.iter().all(|p| p.percent < 0.01 || p.temp_c >= c.to_c));
+        let step = CurvePoint::new;
+        assert_eq!(first_step_at(&ch.points, &app, 46.0), [step(22.0, 0.0), step(46.0, 10.0), step(60.0, 40.0)]);
+        assert_eq!(first_step_at(&ch.points, &app, 60.0), [step(22.0, 0.0), step(60.0, 40.0)]);
+        assert_eq!(first_step_at(&ch.points, &app, 30.0), ch.points, "a curve that starts later already stays");
         // A channel that hardly ever starts gets no advice.
         let mut quiet = ch.clone();
         quiet.points[1].temp_c = 55.0;

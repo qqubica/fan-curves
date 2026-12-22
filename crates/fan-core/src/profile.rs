@@ -343,6 +343,12 @@ impl Profile {
         *self = next;
     }
 
+    /// Whether the fans turn at a level of a curve: it is not 0, and the zero
+    /// snap does not make a stop of it.
+    pub fn turns(&self, percent: f64) -> bool {
+        percent > 0.01 && !(self.zero_snap_enabled && percent < self.zero_snap_percent)
+    }
+
     /// Pull every number back into the range that the rest of the program is
     /// built for. A hand-edited file or a faulty client must not be able to
     /// ask for a negative ramp or an endless window.

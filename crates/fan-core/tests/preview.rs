@@ -1,9 +1,11 @@
-//! The preview against the truth: a day of the simulated PC, a changed curve
-//! run over the record of it, and the same day lived again with that curve.
+//! The preview and the checkup against the truth: a day of the simulated PC, a
+//! changed curve run over the record of it, and the same day lived again with
+//! that curve.
 
-use fan_core::cooling::Cooling;
-use fan_core::whatif::{replay, Recorded, Stats};
-use fan_core::{ChannelConfig, CurvePoint, FanEngine, Profile, SimulatedBackend};
+use fan_core::insight::{checkup, Facts, Finding};
+use fan_core::store::{col, Series};
+use fan_core::whatif::{first_step_at, replay, Recorded, Stats};
+use fan_core::{ChannelConfig, ControlInfo, CurvePoint, DieTemps, FanEngine, HardwareBackend, Profile, SimulatedBackend};
 
 const CPU: usize = 0;
 const CASE: usize = 1;
@@ -31,56 +33,101 @@ fn profile() -> Profile {
     p
 }
 
-/// A day with these settings, as the recorder sees it: one record per channel.
-fn live(p: &Profile) -> Vec<Recorded> {
+fn controls() -> Vec<ControlInfo> {
+    let info = |c: &fan_core::HwControl| ControlInfo {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        rpm: None,
+        min_percent: c.min_percent,
+        tach_floor_rpm: c.tach_floor_rpm,
+        zero_is_automatic: c.zero_is_automatic,
+        truth: None,
+    };
+    SimulatedBackend::new().controls().iter().map(info).collect()
+}
+
+/// A day with these settings, as the recorder keeps it.
+fn live(p: &Profile) -> Series {
     let mut engine = FanEngine::new(SimulatedBackend::new(), p.clone());
     engine.apply();
-    let mut columns = vec![(Vec::new(), Vec::new(), Vec::new()); p.channels.len()];
-    for second in 0..SECONDS {
-        for ((temp, out, rpm), ch) in columns.iter_mut().zip(engine.tick(second as f64)) {
-            temp.push(ch.raw_temp.map_or(f32::NAN, |t| t as f32));
-            out.push(ch.output_percent as f32);
-            rpm.push(ch.rpms.iter().flatten().fold(f32::NAN, |a, v| a.max(*v as f32)));
-        }
+    let mut names = Vec::new();
+    for (i, ch) in p.channels.iter().enumerate() {
+        names.extend(["raw", "avg", "out", "on"].map(|what| col::channel(i, what)));
+        names.extend(ch.control_ids.iter().map(|id| col::rpm(id)));
     }
-    let t: Vec<f64> = (0..SECONDS).map(|s| s as f64).collect();
-    let min = |i| if i == GPU { 30.0 } else { 0.0 };
-    columns.into_iter().enumerate().map(|(i, (temp, out, rpm))| Recorded::new(t.clone(), temp, &out, &rpm, min(i))).collect()
+    let mut day = Series::default();
+    for second in 0..SECONDS {
+        let mut values = Vec::with_capacity(names.len());
+        let number = |v: Option<f64>| v.map_or(f32::NAN, |v| v as f32);
+        for ch in engine.tick(second as f64) {
+            values.extend([number(ch.raw_temp), ch.effective_temp as f32, ch.output_percent as f32]);
+            values.push(f32::from(u8::from(ch.in_charge)));
+            values.extend(ch.rpms.iter().map(|rpm| number(*rpm)));
+        }
+        let row: Vec<(&str, f32)> = names.iter().map(String::as_str).zip(values).collect();
+        day.push(second as f64, &row);
+    }
+    day
 }
 
 #[test]
 fn the_preview_says_what_the_changed_curve_really_does() {
     let settled = profile();
-    // Per case: the channel, and where its first running step goes.
-    let first_step = |channel: usize, to: f64| {
+    // The channel, where its first running step goes, and by how much the
+    // number of starts may be wrong. Close to the temperature at which the part
+    // settles without fans a single degree decides, and 58° is that for the
+    // graphics card.
+    let cases =
+        [(CPU, 62.0, 1.4), (CPU, 48.0, 1.4), (CASE, 70.0, 1.4), (CASE, 50.0, 1.4), (GPU, 44.0, 1.4), (GPU, 58.0, 2.2)];
+    let changed = cases.map(|(channel, to, _)| {
         let mut p = settled.clone();
         let points = &mut p.channels[channel].points;
-        let first = points.iter().position(|p| p.percent >= 20.0).unwrap();
-        points[first].temp_c = to;
-        points.retain(|p| p.percent >= 20.0 && p.temp_c >= to || p.temp_c <= 20.0);
-        points.insert(1, CurvePoint::new(to - 1.0, 0.0));
-        (channel, to, p)
-    };
-    let cases = [
-        first_step(CPU, 62.0),
-        first_step(CPU, 48.0),
-        first_step(CASE, 70.0),
-        first_step(CASE, 50.0),
-        first_step(GPU, 44.0),
-    ];
+        let from = points.iter().find(|p| p.percent >= 20.0).unwrap().temp_c;
+        if to < from {
+            points.iter_mut().find(|p| p.percent >= 20.0).unwrap().temp_c = to;
+            points.retain(|p| p.percent >= 20.0 || p.temp_c < to);
+        } else {
+            *points = first_step_at(points, &settled, to);
+        }
+        p
+    });
     let (record, real) = std::thread::scope(|s| {
-        let days: Vec<_> = cases.iter().map(|(_, _, p)| s.spawn(|| live(p))).collect();
+        let days: Vec<_> = changed.iter().map(|p| s.spawn(|| live(p))).collect();
         (live(&settled), days.into_iter().map(|d| d.join().unwrap()).collect::<Vec<_>>())
     });
-    for ((channel, to, changed), real) in cases.iter().zip(&real) {
-        let others: Vec<Vec<f32>> =
-            record.iter().enumerate().filter(|(i, _)| i != channel).map(|(_, r)| r.share.clone()).collect();
-        let cooling = Cooling::fit(&record[*channel], &others);
-        let run = |r: &Recorded| -> Stats { replay(r, &cooling, &changed.channels[*channel], changed).stats };
-        let (said, is) = (run(&record[*channel]), run(&real[*channel]));
+    let controls = controls();
+    for (((channel, to, wrong), changed), real) in cases.into_iter().zip(&changed).zip(&real) {
+        let (was, cooling) = Recorded::read(&record, &settled, channel, &controls).unwrap();
+        let (is, _) = Recorded::read(real, changed, channel, &controls).unwrap();
+        let run = |r: &Recorded| -> Stats { replay(r, &cooling, &changed.channels[channel], changed).stats };
+        let (said, is) = (run(&was), run(&is));
         let what = format!("channel {channel}, first step at {to}°: said {said:?}, is {is:?}, {cooling:?}");
-        assert!((said.silent - is.silent).abs() < 0.08, "{what}");
+        assert!((said.silent - is.silent).abs() < 0.07, "{what}");
         let ratio = (said.starts_per_day() + 10.0) / (is.starts_per_day() + 10.0);
-        assert!((0.6..1.7).contains(&ratio), "{what}");
+        assert!((1.0 / wrong..wrong).contains(&ratio), "{what}");
     }
+}
+
+#[test]
+fn advice_about_starts_is_one_change_and_needs_a_measurement() {
+    let settled = profile();
+    let (day, controls) = (live(&settled), controls());
+    let facts = Facts { profile: &settled, sensors: &[], controls: &controls, dies: DieTemps::default() };
+    let all = checkup(&facts, &|_| day.clone());
+    let about =
+        |channel: usize| all.iter().find(|f: &&Finding| f.channel == Some(channel) && f.title.ends_with("start too often"));
+    let fix = about(GPU).and_then(|f| f.fix.clone()).expect("three hundred starts a day");
+
+    // Accepted after another edit of the same curve, it keeps that one.
+    let mut p = settled.clone();
+    p.channels[GPU].points[3].percent = 55.0;
+    (fix.change)(&mut p);
+    assert!(p.calm_stops_enabled);
+    assert!(p.channels[GPU].points.contains(&CurvePoint::new(70.0, 55.0)), "{:?}", p.channels[GPU].points);
+
+    // The case fans change with the cooler of the CPU. What they do alone is
+    // not known, so there is no advice with numbers.
+    let (rec, cooling) = Recorded::read(&day, &settled, CASE, &controls).unwrap();
+    assert!(!cooling.measured && replay(&rec, &cooling, &settled.channels[CASE], &settled).stats.starts_per_day() > 40.0);
+    assert!(about(CASE).is_none(), "{all:?}");
 }

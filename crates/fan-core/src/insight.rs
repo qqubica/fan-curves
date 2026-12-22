@@ -204,13 +204,14 @@ impl<'a> Channel<'a> {
         }
         let app = self.facts.profile;
         let (rec, cooling) = Recorded::read(&self.record, app, self.index, self.facts.controls)?;
-        let c = whatif::calmer(&rec, &cooling, self.ch, app)?;
+        // Without a measurement every number here would be a guess.
+        let c = Some(cooling).filter(|c| c.measured).and_then(|c| whatif::calmer(&rec, &c, self.ch, app))?;
         let moves = c.to_c > c.from_c;
-        let (i, points) = (self.index, c.points);
+        let (i, to_c) = (self.index, c.to_c);
         let change = move |p: &mut Profile| {
             p.calm_stops_enabled = true;
-            if let Some(ch) = p.channels.get_mut(i).filter(|_| moves) {
-                ch.points.clone_from(&points);
+            if let Some(ch) = p.channels.get(i).filter(|_| moves) {
+                p.channels[i].points = whatif::first_step_at(&ch.points, p, to_c);
             }
         };
         let step = if moves { format!(", first step from {:.0}° to {:.0}°", c.from_c, c.to_c) } else { String::new() };
@@ -221,10 +222,12 @@ impl<'a> Channel<'a> {
         };
         Some(self.found(
             Weight::Advice,
-            format!("{} start {:.0} times a day", self.ch.name, c.now.starts_per_day()),
+            format!("{} start too often", self.ch.name),
             format!(
-                "They cool the part below the first step, stop, and it warms up again. With this change they would have \
-                 started {:.0} times a day, with {}.",
+                "They cool the part below the first step, stop, and it warms up again. Over the last {}, these \
+                 settings make about {:.0} starts a day. With this change it would be about {:.0}, with {}.",
+                days(self.days),
+                c.now.starts_per_day(),
                 c.then.starts_per_day(),
                 if (c.then.peak_c - c.now.peak_c).abs() < 1.0 {
                     format!("the same peak of {:.0}°", c.then.peak_c)
@@ -318,10 +321,8 @@ impl<'a> Channel<'a> {
     }
 
     fn steps_below_minimum(&self) -> Option<Finding> {
-        let app = self.facts.profile;
-        // A step that the stop threshold swallows is a stop.
-        let runs = |percent: f64| percent > 0.01 && !(app.zero_snap_enabled && percent < app.zero_snap_percent);
-        let low = self.ch.points.iter().filter(|p| runs(p.percent) && p.percent < self.min_percent - 0.5).count();
+        let slow = |percent: f64| self.facts.profile.turns(percent) && percent < self.min_percent - 0.5;
+        let low = self.ch.points.iter().filter(|p| slow(p.percent)).count();
         (low > 0).then(|| {
             self.found(
                 Weight::Note,

@@ -254,7 +254,10 @@ the record how fast the fans cool the part (`docs/lessons/control-group.md`):
 - `tests/preview.rs` holds the preview against the truth: a simulated day is
   lived again with the changed curve. **Run it after every change here**, and do
   not judge a fit by its numbers, only by what it predicts. Before the control
-  group the time off was wrong by 12 points on average, now by 1.
+  group the time off was wrong by 12 points on average, now by 1 (at worst by 6).
+  The number of starts is wrong by 10 % on average, and by up to 1.8 times where
+  the new first step lies close to the temperature that the part has without fans.
+- The checkup gives advice with numbers only when `measured` is true.
 - At 0 % the driver of a graphics card may keep its fans on. The replay takes what
   it did at the nearest recorded stop within a minute. From 62° on the driver is
   taken to keep them on, whatever the record says about cooler hours.
