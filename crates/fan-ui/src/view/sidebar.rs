@@ -108,10 +108,13 @@ fn numbers(ui: &mut Ui, app: &App, r: &mut Rect) {
     let mut big = r.take_top(48.0);
     let average = app.state().map_or(f64::NAN, |s| s.effective_temp);
     let text = degrees(average);
-    let w = ui.p.width(&text, HERO).max(118.0);
-    ui.p.text(big.take_left(w), &text, HERO, STRONG, Align::Left);
-    big.take_left(18.0);
     let speed = app.state().map_or("–".into(), |s| format!("{:.0}%", s.output_percent));
+    // "100%" needs a part of the gap.
+    let room = big.w - ui.p.width(&speed, HERO).ceil();
+    let w = ui.p.width(&text, HERO).max(118.0);
+    let gap = (room - w).clamp(6.0, 18.0);
+    ui.p.text(big.take_left(w), &text, HERO, STRONG, Align::Left);
+    big.take_left(gap);
     ui.p.text(big, &speed, HERO, BODY, Align::Left);
     r.take_top(6.0);
     let mut below = r.take_top(16.0);
@@ -121,7 +124,7 @@ fn numbers(ui: &mut Ui, app: &App, r: &mut Rect) {
         w if w < 120.0 => format!("average over {} s", number(w)),
         w => format!("average over {} min", number(w / 60.0)),
     };
-    ui.p.text(below.take_left(w + 18.0), &what, SMALL, QUIET, Align::Left);
+    ui.p.text(below.take_left(w + gap), &what, SMALL, QUIET, Align::Left);
     let driven = !app.ready() || app.state().is_some_and(|s| s.applied);
     let automatic = app.status.applying
         && app
