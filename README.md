@@ -149,8 +149,10 @@ install folder and the Start menu entry.
 - **Developer mode** shows the rest: how each channel reacts, which sensors and
   fans it has (with live values, names of your own, and a button that makes one
   fan loud so that you find it), the journal and the checkup.
-- **History**: the wheel moves, Ctrl and the wheel zooms, dragging moves, a
-  double-click returns to now.
+- **History**: press and drag to the left or right over a part, and it fills the
+  graph, down to single seconds also weeks back. "Zoom out" or a double-click goes one step
+  back. The wheel moves, Ctrl and the wheel zooms, Shift and dragging moves,
+  Escape lets go of a mark.
 - **Pause** hands every fan back to the BIOS. **All fans at one speed** and **Stop
   all fans** are temporary: until you say so, for 15 minutes, or until it is
   cool. At 100 % every fan header of the PC runs at full speed. Below that, and

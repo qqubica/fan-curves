@@ -2,18 +2,21 @@
 //! of its own, over one clock. Two scales in one picture always tell a story
 //! that is not there.
 
-use fan_core::clock;
+use fan_core::clock::{self, Civil};
+use fan_core::journal::minutes;
 use fan_core::HeatSources;
 
 use super::parts::{self, degrees, local, weekday};
-use crate::app::{App, RANGES};
+use crate::app::{App, Grip, RANGES};
 use crate::history::Cell;
 use crate::paint::*;
 use crate::theme::*;
-use crate::ui::{id, Cursor, Look, Ui};
+use crate::ui::{id, Cursor, Key, Look, Ui};
 
 /// Left of the lanes, for their scales.
 const SCALE: f32 = 34.0;
+/// A mark narrower than this is a click with an unsteady hand.
+const LEAST_MARK: f32 = 4.0;
 
 /// Time and the lanes that share it.
 #[derive(Clone, Copy)]
@@ -39,7 +42,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, mut r: Rect) {
     r.take_top(8.0);
     let clock = r.take_bottom(18.0);
     let lanes = rect(r.x + SCALE, r.y, r.w - SCALE - 2.0, r.h);
-    let (from, to) = app.stretch();
+    let (from, to) = gliding(ui, app);
     let span = Span { r: lanes, from, to };
     let n = lanes.w as usize;
     let cells = app.history.cells(app.channel, from, to, n, app.now);
@@ -53,7 +56,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, mut r: Rect) {
     let heat = rest;
 
     let ghost = Ghost::over(app, span, n);
-    time_axis(ui, span, clock);
+    time_axis(ui, span, clock, &local(app.now));
     if cells.iter().all(|c| c.is_empty() && c.cpu.is_nan() && c.gpu.is_nan()) {
         let text = if app.shown().telemetry_logging_enabled {
             "The daemon was not running then, or this was before its history begins."
@@ -71,22 +74,77 @@ pub fn draw(ui: &mut Ui, app: &mut App, mut r: Rect) {
     if let Some(t) = hover {
         let x = span.x(t);
         ui.p.line(pt(x, lanes.y), pt(x, lanes.bottom()), 1.0, WHITE.alpha(0.34), Dash::Solid);
-        let c = local(t);
-        let time = if app.view.seconds > 86_400.0 {
-            format!("{} {} {}:{:02}", weekday(&c), c.day, c.hour, c.minute)
-        } else {
-            format!("{}:{:02}:{:02}", c.hour, c.minute, c.second)
-        };
-        let half = 44.0;
-        parts::plate(
-            ui,
-            pt(x.clamp(lanes.x + half - 20.0, lanes.right() - half + 14.0), clock.y + 11.0),
-            Align::Center,
-            &time,
-            STRONG,
-        );
+        time_plate(ui, lanes, clock, x, &moment(t, app.now, app.view.seconds <= 86_400.0));
         events(ui, app, span, x, heat);
     }
+    if let Some(Grip::Mark(a, b)) = app.grip {
+        mark(ui, app, span, clock, a.min(b), a.max(b));
+    }
+}
+
+/// The stretch to draw: the one of the view, or one on the way to it after a
+/// zoom into a marked part or back.
+fn gliding(ui: &mut Ui, app: &App) -> (f64, f64) {
+    let to = app.stretch();
+    let left = f64::from(app.steps as f32 - ui.motion(id("past glides"), app.steps as f32, 0.28)).clamp(0.0, 1.0);
+    if left == 0.0 {
+        return to;
+    }
+    // The width changes by the same factor in the same time, and one moment
+    // stands still: so it looks like coming closer.
+    let (w0, w1) = (app.left.1 - app.left.0, to.1 - to.0);
+    let w = w0.powf(left) * w1.powf(1.0 - left);
+    let way = if (w0 - w1).abs() > 1.0 { (w0 - w) / (w0 - w1) } else { 1.0 - left };
+    let from = app.left.0 + (to.0 - app.left.0) * way;
+    (from, from + w)
+}
+
+/// A moment in words, with its day when that is not today.
+fn moment(t: f64, now: f64, seconds: bool) -> String {
+    let c = local(t);
+    let day = if is_same_day(&c, &local(now)) { String::new() } else { format!("{} {} ", weekday(&c), c.day) };
+    let clock =
+        if seconds { format!("{}:{:02}:{:02}", c.hour, c.minute, c.second) } else { format!("{}:{:02}", c.hour, c.minute) };
+    day + &clock
+}
+
+fn is_same_day(a: &Civil, b: &Civil) -> bool {
+    (a.year, a.month, a.day) == (b.year, b.month, b.day)
+}
+
+/// A plate on the time axis, all of it under the lanes.
+fn time_plate(ui: &mut Ui, lanes: Rect, clock: Rect, x: f32, text: &str) {
+    let half = ui.p.width(text, AXIS) / 2.0 + 5.0;
+    let x = x.clamp(lanes.x + half - 4.0, lanes.right() - half + 2.0);
+    parts::plate(ui, pt(x, clock.y + 11.0), Align::Center, text, STRONG);
+}
+
+fn how_long(seconds: f64) -> String {
+    let hours = (seconds / 3600.0).round() as u64;
+    match (hours / 24, hours % 24) {
+        (0 | 1, _) => minutes(seconds),
+        (days, 0) => format!("{days} days"),
+        (days, h) => format!("{days} days {h} h"),
+    }
+}
+
+/// The part under the hand: the rest steps back, and the axis says what a
+/// zoom would show.
+fn mark(ui: &mut Ui, app: &App, span: Span, clock: Rect, a: f64, b: f64) {
+    let r = span.r;
+    let (left, right) = (span.x(a).clamp(r.x, r.right()), span.x(b).clamp(r.x, r.right()));
+    ui.p.fill(rect(r.x, r.y, left - r.x, r.h), 0.0, CARD.alpha(0.66));
+    ui.p.fill(rect(right, r.y, r.right() - right, r.h), 0.0, CARD.alpha(0.66));
+    ui.p.fill(rect(left, r.y, right - left, r.h), 0.0, WHITE.alpha(0.045));
+    for x in [left, right] {
+        ui.p.line(pt(x, r.y), pt(x, r.bottom()), 1.0, WHITE.alpha(0.62), Dash::Solid);
+    }
+    // As exact as the pixels are.
+    let seconds = span.to - span.from <= 3600.0;
+    let one_day = is_same_day(&local(a), &local(b));
+    let end = moment(b, if one_day { b } else { app.now }, seconds);
+    let text = format!("{} – {end}  ·  {}", moment(a, app.now, seconds), how_long(b - a));
+    time_plate(ui, r, clock, (left + right) / 2.0, &text);
 }
 
 /// The run that the changed settings would have made of the same time.
@@ -335,9 +393,13 @@ const STEPS: [f64; 18] = [
     1_209_600.0,
 ];
 
-fn time_axis(ui: &mut Ui, span: Span, r: Rect) {
+fn time_axis(ui: &mut Ui, span: Span, r: Rect, today: &Civil) {
     let per_label = (span.to - span.from) / f64::from(span.r.w / 78.0);
     let step = STEPS.into_iter().find(|s| *s >= per_label).unwrap_or(STEPS[STEPS.len() - 1]);
+    // A view of one day that is not today says which one it is. Any longer view
+    // has a midnight with the name of its day.
+    let (first, last) = (local(span.from), local(span.to));
+    let mut unnamed = is_same_day(&first, &last) && !is_same_day(&first, today);
     for t in grid(span.from, span.to, step, offset) {
         let x = span.x(t);
         ui.p.line(pt(x, span.r.y), pt(x, span.r.bottom()), 1.0, HAIR.fade(0.8), Dash::Solid);
@@ -345,6 +407,8 @@ fn time_axis(ui: &mut Ui, span: Span, r: Rect) {
         let midnight = (c.hour, c.minute, c.second) == (0, 0, 0);
         let label = if step >= 86_400.0 || midnight {
             format!("{} {}", weekday(&c), c.day)
+        } else if unnamed && x > span.r.x + 12.0 {
+            format!("{} {}  {}:{:02}", weekday(&c), c.day, c.hour, c.minute)
         } else if step < 60.0 {
             format!("{}:{:02}:{:02}", c.hour, c.minute, c.second)
         } else {
@@ -352,7 +416,8 @@ fn time_axis(ui: &mut Ui, span: Span, r: Rect) {
         };
         let place = rect(x - 36.0, r.y + 4.0, 72.0, 14.0);
         if place.x > span.r.x - 24.0 && place.right() < span.r.right() + 14.0 {
-            ui.p.text(place, &label, AXIS, if midnight { BODY } else { QUIET }, Align::Center);
+            let names_the_day = midnight || std::mem::take(&mut unnamed);
+            ui.p.text(place.grow(20.0), &label, AXIS, if names_the_day { BODY } else { QUIET }, Align::Center);
         }
     }
 }
@@ -377,18 +442,43 @@ fn grid(from: f64, to: f64, step: f64, offset: impl Fn(f64) -> f64) -> Vec<f64> 
     out
 }
 
-/// Wheel, drag and double-click. Returns the moment under the pointer.
+/// A drag marks a part and zooms into it, with Shift it moves the time; the
+/// wheel, and double-click for the way back. Returns the moment under the
+/// pointer.
 fn hands(ui: &mut Ui, app: &mut App, lanes: Rect, span: Span) -> Option<f64> {
     let id = id("past");
     let t = ui.touch(id, lanes);
     let seconds = app.view.seconds;
     let m = ui.input.mouse?;
     if t.held {
-        ui.cursor = Cursor::Move;
-        if ui.dragged(3.0).is_some() {
-            // The moment that the hand took stays under it.
-            let grip = *app.grip.get_or_insert(span.t(m.x));
-            app.pan(grip - span.t(m.x));
+        if ui.key(Key::Escape) {
+            ui.mem.let_go();
+            app.grip = None;
+            return None;
+        }
+        if let Some(by) = ui.dragged(3.0) {
+            let took = span.t(m.x - by.x);
+            let begun = if ui.input.shift { Grip::Move(took) } else { Grip::Mark(took, took) };
+            match app.grip.unwrap_or(begun) {
+                // The moment that the hand took stays under it.
+                Grip::Move(held) => {
+                    ui.cursor = Cursor::Move;
+                    app.grip = Some(Grip::Move(held));
+                    app.pan(held - span.t(m.x));
+                }
+                Grip::Mark(a, _) => {
+                    ui.cursor = Cursor::Cross;
+                    let b = span.t(m.x.clamp(lanes.x, lanes.right()));
+                    app.grip = Some(Grip::Mark(a, b));
+                    if t.released {
+                        app.grip = None;
+                        if (span.x(b) - span.x(a)).abs() >= LEAST_MARK {
+                            app.zoom_into(a, b);
+                        }
+                        ui.soon();
+                    }
+                }
+            }
             return None;
         }
     } else {
@@ -408,7 +498,8 @@ fn hands(ui: &mut Ui, app: &mut App, lanes: Rect, span: Span) -> Option<f64> {
         ui.soon();
     }
     if ui.input.double {
-        app.view.end = None;
+        app.zoom_out();
+        ui.soon();
     }
     Some(at)
 }
@@ -418,10 +509,12 @@ fn header(ui: &mut Ui, app: &mut App, mut r: Rect, cells: &[Cell], cools: HeatSo
     if let Some(i) = ui.choice(r.take_left(300.0), &RANGES.map(|(n, _)| n), on, SMALL) {
         app.show_range(RANGES[i].1);
     }
-    if app.view.end.is_some() {
+    if app.is_zoomed() || app.view.end.is_some() {
         r.take_left(8.0);
-        if ui.button(r.take_left(92.0), "Back to now", Look::Normal) {
-            app.view.end = None;
+        let name = if app.is_zoomed() { "Zoom out" } else { "Back to now" };
+        if ui.button(r.take_left(92.0), name, Look::Normal) {
+            app.zoom_out();
+            ui.soon();
         }
     }
     r.take_left(12.0);
@@ -506,5 +599,37 @@ mod tests {
         assert_eq!(hours, [23, 23, 22, 22], "midnight in UTC, before and after");
         let step = grid(change - 7200.0, change + 7200.0, 3600.0, offset);
         assert!(step.windows(2).all(|w| w[1] - w[0] == 3600.0), "{step:?}");
+    }
+
+    #[test]
+    fn a_zoom_glides_from_one_stretch_to_the_other() {
+        use crate::ui::testing::step;
+        let mut a = App::new(1e9);
+        a.show_range(2_592_000.0);
+        let mut m = crate::ui::Memory::default();
+        let mut look = |a: &App, now| {
+            step(&mut m, crate::ui::Input { now, ..Default::default() }, |ui| (gliding(ui, a), ui.again.is_some())).0
+        };
+        let whole = a.stretch();
+        assert_eq!(look(&a, 0.0), (whole, false));
+        for (begin, change) in [(1.0, true), (3.0, false)] {
+            let before = look(&a, begin).0;
+            if change {
+                a.zoom_into(1e9 - 900_000.0, 1e9 - 896_400.0);
+            } else {
+                a.zoom_out();
+            }
+            let goal = a.stretch();
+            let (outer, inner) = if change { (before, goal) } else { (goal, before) };
+            let mut last = before;
+            for i in 1..60 {
+                let (at, moves) = look(&a, begin + f64::from(i) * 0.016);
+                assert!(at.0 >= outer.0 - 1e-3 && at.1 <= outer.1 + 1e-3, "never beyond the wider one");
+                assert!(at.0 <= inner.0 + 1e-3 && at.1 >= inner.1 - 1e-3, "the marked part is always on it");
+                assert!(((at.1 - at.0) <= (last.1 - last.0) + 1e-3) == change || !moves, "only one way");
+                last = at;
+            }
+            assert_eq!((last, look(&a, begin + 1.0)), (goal, (goal, false)), "it arrives, and rests");
+        }
     }
 }

@@ -375,6 +375,41 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_over_the_history_zooms_into_what_it_marks() {
+        let mut a = app();
+        a.view.seconds = 21_600.0;
+        let mut m = Memory::default();
+        m.still = true;
+        let (left, right) = (pt(500.0, 700.0), pt(700.0, 760.0));
+        let drag = |a: &mut App, m: &mut Memory, from: Point, to: Point, input: Input| {
+            look(a, m, Input { pressed: true, ..at(from) });
+            let sheet = look(a, m, Input { mouse: Some(to), ..input.clone() });
+            look(a, m, Input { released: true, mouse: Some(to), ..input });
+            sheet
+        };
+        let whole = a.stretch();
+        // A click with an unsteady hand is no zoom, and Escape lets go.
+        drag(&mut a, &mut m, left, pt(502.0, 700.0), Input::default());
+        drag(&mut a, &mut m, left, right, Input { keys: vec![Key::Escape], ..Default::default() });
+        assert_eq!(a.stretch(), whole);
+        // From right to left it is the same as from left to right.
+        let sheet = drag(&mut a, &mut m, right, left, Input::default());
+        assert!(sheet.has("·  1 h"), "the axis says how much is marked");
+        let (from, to) = a.stretch();
+        assert!(from > whole.0 && to < whole.1 && a.grip.is_none());
+        // The wheel and Shift move the time without a change of its width.
+        drag(&mut a, &mut m, left, right, Input { shift: true, ..Default::default() });
+        assert!(a.stretch().0 < from && (a.view.seconds - (to - from)).abs() < 1e-6);
+        // Beyond the edge the mark ends at the edge.
+        drag(&mut a, &mut m, left, pt(5000.0, 0.0), Input::default());
+        assert!(a.stretch().1 <= a.now && a.view.seconds < to - from);
+        click_on(&mut a, "Zoom out");
+        click_on(&mut a, "Zoom out");
+        assert_eq!(a.stretch(), whole);
+        assert!(!look(&mut a, &mut m, Input::default()).has("Back to now"));
+    }
+
+    #[test]
     fn the_history_is_deleted_only_after_a_second_yes() {
         let mut a = app();
         a.developer = true;

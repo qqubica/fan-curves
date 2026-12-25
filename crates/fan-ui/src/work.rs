@@ -13,7 +13,7 @@ use fan_core::whatif::{self, Recorded, Stats};
 use fan_core::{DieTemps, Profile};
 
 use crate::app::News;
-use crate::history::{Coarse, History};
+use crate::history::{Coarse, History, Piece};
 
 pub enum Job {
     /// The last day of every channel, after a connection.
@@ -25,6 +25,13 @@ pub enum Job {
     Month {
         dir: PathBuf,
         channel: usize,
+    },
+    /// Every tick of one channel between two moments.
+    Piece {
+        dir: PathBuf,
+        channel: usize,
+        from: f64,
+        to: f64,
     },
     Preview(Box<Question>),
     Checkup {
@@ -98,6 +105,7 @@ const LEAST_SECONDS: f64 = 10.0;
 #[derive(Default)]
 struct Desk {
     day: Option<Job>,
+    piece: Option<Job>,
     month: Option<Job>,
     preview: Option<Job>,
     checkup: Option<Job>,
@@ -117,12 +125,20 @@ impl Worker {
             loop {
                 let job = {
                     let (desk, bell) = &*desk;
-                    let empty =
-                        |d: &mut Desk| d.day.is_none() && d.month.is_none() && d.preview.is_none() && d.checkup.is_none();
-                    let mut d = bell.wait_while(desk.lock().unwrap(), empty).unwrap();
-                    d.day.take().or_else(|| d.preview.take()).or_else(|| d.month.take()).or_else(|| d.checkup.take())
+                    // What a person waits for comes first.
+                    let next = |d: &mut Desk| {
+                        let all = [&mut d.day, &mut d.piece, &mut d.preview, &mut d.month, &mut d.checkup];
+                        all.into_iter().find_map(Option::take)
+                    };
+                    let mut d = desk.lock().unwrap();
+                    loop {
+                        match next(&mut d) {
+                            Some(job) => break job,
+                            None => d = bell.wait(d).unwrap(),
+                        }
+                    }
                 };
-                if let Some(news) = job.and_then(|j| work(j, &mut memory)) {
+                if let Some(news) = work(job, &mut memory) {
                     tell(news);
                 }
             }
@@ -135,6 +151,7 @@ impl Worker {
         let mut d = desk.lock().unwrap();
         match &job {
             Job::Day { .. } => d.day = Some(job),
+            Job::Piece { .. } => d.piece = Some(job),
             Job::Month { .. } => d.month = Some(job),
             Job::Preview(_) => d.preview = Some(job),
             Job::Checkup { .. } => d.checkup = Some(job),
@@ -152,6 +169,7 @@ fn work(job: Job, memory: &mut Option<Week>) -> Option<News> {
     Some(match job {
         Job::Day { dir, recent } => News::Day(History::load(&dir, &recent, now)),
         Job::Month { dir, channel } => News::Month(Coarse::load(&dir, channel, now - 31.0 * 86_400.0, now)),
+        Job::Piece { dir, channel, from, to } => News::Piece(Piece::load(&dir, channel, from, to)),
         Job::Preview(q) => News::Preview(answer(&q, memory, now)?),
         Job::Checkup { dir, profile, inventory, dies } => News::Checkup(checkup(&dir, &profile, &inventory, dies, now)),
     })

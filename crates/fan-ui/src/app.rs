@@ -10,7 +10,7 @@ use fan_core::proto::{Ack, Inventory, ProfileReply, Recent, Request, Status};
 use fan_core::store::Series;
 use fan_core::{ChannelConfig, ChannelStatus, FixedUntil, Profile};
 
-use crate::history::{Coarse, History};
+use crate::history::{Coarse, History, Piece};
 use crate::work::{Answer, Job, Question};
 
 pub enum News {
@@ -35,6 +35,7 @@ pub enum News {
     // From the worker.
     Day(Series),
     Month(Coarse),
+    Piece(Piece),
     Preview(Answer),
     Checkup(Vec<Finding>),
 }
@@ -62,10 +63,19 @@ pub struct View {
     pub end: Option<f64>,
 }
 
+/// What the hand does with the history that it holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Grip {
+    /// It moves the time; this moment stays under it.
+    Move(f64),
+    /// It marks a part, from the first moment to the second.
+    Mark(f64, f64),
+}
+
 pub const RANGES: [(&str, f64); 6] =
     [("10 min", 600.0), ("1 h", 3600.0), ("6 h", 21_600.0), ("24 h", 86_400.0), ("7 d", 604_800.0), ("30 d", 2_592_000.0)];
 
-const SHORTEST: f64 = 120.0;
+const SHORTEST: f64 = 30.0;
 const LONGEST: f64 = 2_592_000.0;
 
 pub struct App {
@@ -102,7 +112,15 @@ pub struct App {
     /// The recorded part of the last day has come.
     day_read: bool,
     pub view: View,
+    /// The views from before each zoom into a marked part, the oldest first.
+    wider: Vec<View>,
+    /// The stretch that the last such step left, and how many there were: the
+    /// history glides from the one to the other.
+    pub left: (f64, f64),
+    pub steps: u32,
     month_asked: Option<(usize, f64)>,
+    /// Channel and stretch of the ticks that the worker was asked for.
+    piece_asked: Option<(usize, f64, f64)>,
     pub preview: Option<Answer>,
     preview_at: f64,
     /// Counts how often the history was deleted.
@@ -114,8 +132,7 @@ pub struct App {
     pub hint: Option<(String, f64)>,
     /// The question whether the history shall really go stands until then.
     pub sure_until: f64,
-    /// The moment of the history that the hand holds.
-    pub grip: Option<f64>,
+    pub grip: Option<Grip>,
     /// A view shows readings of every sensor, so they must be fresh.
     pub wants_inventory: bool,
 
@@ -160,7 +177,11 @@ impl App {
             history: History::default(),
             day_read: false,
             view: View { seconds: RANGES[0].1, end: None },
+            wider: Vec::new(),
+            left: (0.0, 0.0),
+            steps: 0,
             month_asked: None,
+            piece_asked: None,
             preview: None,
             preview_at: 0.0,
             era: 0,
@@ -198,8 +219,8 @@ impl App {
     }
 
     /// Whether everything has come that a window asks for by itself: the last
-    /// day, the preview of the channel, the checkup, and the month where the
-    /// history shows it.
+    /// day, the preview of the channel, the checkup, and the month or the
+    /// piece of it where the history shows them.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn has_everything(&self) -> bool {
         let (from, to) = self.stretch();
@@ -209,6 +230,7 @@ impl App {
             && self.preview.as_ref().is_some_and(|p| p.channel == self.channel)
             && self.findings.is_some()
             && (!History::is_long(from, to, self.now) || month())
+            && (!History::is_close(from, to, self.now) || self.history.has_piece(self.channel, from, to))
     }
 
     /// The settings before the change that the preview talks about.
@@ -318,6 +340,7 @@ impl App {
                 self.day_read = true;
             }
             News::Month(m) => self.history.coarse = Some(m),
+            News::Piece(p) => self.history.piece = Some(p),
             News::Preview(p) if p.era != self.era => {}
             News::Preview(p) => self.preview = Some(p),
             News::Checkup(f) => self.findings = Some(f),
@@ -386,6 +409,7 @@ impl App {
             Request::ClearHistory if ack.ok => {
                 self.history = History::default();
                 self.month_asked = None;
+                self.piece_asked = None;
                 self.preview = None;
                 self.era += 1;
                 self.look_again();
@@ -471,6 +495,14 @@ impl App {
         if wanted && self.month_asked.is_none_or(|(c, at)| c != self.channel || self.now - at > LOOK_AGAIN_SECONDS) {
             self.month_asked = Some((self.channel, self.now));
             self.jobs.push(Job::Month { dir: self.dir(), channel: self.channel });
+        }
+        let outside = |(c, a, b): (usize, f64, f64)| c != self.channel || from < a || to > b;
+        if History::is_close(from, to, self.now) && self.piece_asked.is_none_or(outside) {
+            // With room on both sides, so that moving on does not ask each time.
+            let room = ((to - from) / 2.0).max(1800.0);
+            let (from, to) = (from - room, to + room);
+            self.piece_asked = Some((self.channel, from, to));
+            self.jobs.push(Job::Piece { dir: self.dir(), channel: self.channel, from, to });
         }
     }
 
@@ -644,18 +676,51 @@ impl App {
         let end = around + seconds * (1.0 - share);
         self.view.seconds = seconds;
         self.view.end = if share >= 1.0 { None } else { Some(end).filter(|e| *e < self.now) };
+        self.wider.retain(|v| v.seconds > seconds);
+    }
+
+    /// Show the part between two moments, whichever comes first.
+    pub fn zoom_into(&mut self, a: f64, b: f64) {
+        let seconds = (b - a).abs().max(SHORTEST);
+        if seconds >= self.view.seconds {
+            return;
+        }
+        let end = (a + b + seconds) / 2.0;
+        self.wider.push(self.view);
+        // A part that reaches to now goes on following the clock.
+        self.step_to(View { seconds, end: Some(end).filter(|e| *e < self.now - seconds * 0.002) });
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        !self.wider.is_empty()
+    }
+
+    /// Back to the view before the last zoom, and without one back to now.
+    pub fn zoom_out(&mut self) {
+        match self.wider.pop() {
+            Some(before) => self.step_to(before),
+            None => self.view.end = None,
+        }
+    }
+
+    fn step_to(&mut self, view: View) {
+        self.left = self.stretch();
+        self.steps += 1;
+        self.view = view;
     }
 
     pub fn show_range(&mut self, seconds: f64) {
         let middle = self.view.end.map(|end| end - self.view.seconds / 2.0);
         self.view.seconds = seconds;
         self.view.end = middle.map(|m| m + seconds / 2.0).filter(|e| *e < self.now);
+        self.wider.clear();
     }
 
     /// Bring a moment of the journal into the history.
     pub fn go_to(&mut self, t: f64) {
         self.view.seconds = self.view.seconds.min(3600.0);
         self.view.end = Some(t + self.view.seconds * 0.4).filter(|e| *e < self.now);
+        self.wider.clear();
     }
 }
 
@@ -923,5 +988,45 @@ mod tests {
         assert!(((at - f2) / (t2 - f2) - 300.0 / (to - from)).abs() < 1e-9, "the point under the pointer stays");
         a.zoom(1e9, at);
         assert_eq!(a.view.seconds, LONGEST);
+    }
+
+    #[test]
+    fn a_zoom_into_a_part_is_taken_back_step_by_step() {
+        let mut a = app();
+        let now = a.now;
+        a.show_range(86_400.0);
+        a.zoom_into(now - 7200.0, now - 10_800.0); // marked from right to left
+        assert_eq!(a.stretch(), (now - 10_800.0, now - 7200.0));
+        a.zoom_into(now - 9000.0, now - 8999.0);
+        assert_eq!(a.stretch(), (now - 9014.5, now - 8984.5), "no closer than the ticks have something to show");
+        a.zoom_into(now - 9010.0, now - 9000.0);
+        assert_eq!(a.stretch(), (now - 9014.5, now - 8984.5));
+        a.zoom_out();
+        assert_eq!(a.stretch(), (now - 10_800.0, now - 7200.0));
+        a.zoom_out();
+        assert!(!a.is_zoomed());
+        assert_eq!(a.view, View { seconds: 86_400.0, end: None }, "it follows the clock again");
+        a.zoom_into(now - 600.0, now);
+        assert_eq!(a.view, View { seconds: 600.0, end: None }, "a part that reaches to now does too");
+        a.zoom(1000.0, now);
+        assert!(!a.is_zoomed(), "the wheel has already gone further out");
+    }
+
+    #[test]
+    fn a_close_look_at_an_old_day_asks_for_its_ticks_once() {
+        let mut a = app();
+        let asked = |a: &mut App| {
+            a.plan();
+            a.jobs.drain(..).filter(|j| matches!(j, Job::Piece { .. })).count()
+        };
+        a.show_range(2_592_000.0);
+        assert_eq!(asked(&mut a), 0);
+        let day = a.now - 5.0 * 86_400.0;
+        a.zoom_into(day, day + 7200.0);
+        assert_eq!((asked(&mut a), asked(&mut a)), (1, 0));
+        a.pan(-600.0);
+        assert_eq!(asked(&mut a), 0, "there is room beside it");
+        a.pan(-7200.0);
+        assert_eq!(asked(&mut a), 1);
     }
 }

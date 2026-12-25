@@ -6,8 +6,8 @@
 //! `back SECONDS` (how far the history is scrolled back), `simple 1`,
 //! `scale 1.5`, `mouse X,Y`, `click X,Y`, `double X,Y`, `type TEXT` (`<` is the
 //! Backspace key), `tabs N` (presses the key), `drag X,Y,X2,Y2` (keeps
-//! holding), `wait SECONDS` (without it the picture is taken as soon as
-//! everything is there).
+//! holding), `swipe X,Y,X2,Y2` (lets go), `wait SECONDS` (without it the
+//! picture is taken as soon as everything is there).
 
 use std::io;
 use std::sync::mpsc::channel;
@@ -43,7 +43,7 @@ pub fn take(args: &[String], simulation: bool) -> io::Result<()> {
     let link = Link::start(move |n| drop(tell.send(n)));
     let worker = Worker::start(move |n| drop(also.send(n)));
     let (mut scale, mut wait, mut channel) = (1.0f32, None, 0);
-    let (mut mouse, mut click, mut drag) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut mouse, mut click, mut drag, mut swipe) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut double, mut typed, mut tabs) = (Vec::new(), String::new(), 0);
     for option in options.chunks(2) {
         let [name, value] = option else { return Err(wrong()) };
@@ -66,6 +66,7 @@ pub fn take(args: &[String], simulation: bool) -> io::Result<()> {
             "mouse" => mouse = points(value),
             "click" => click = points(value),
             "drag" => drag = points(value),
+            "swipe" => swipe = points(value),
             "double" => double = points(value),
             "type" => typed = value.clone(),
             "tabs" => tabs = number as usize,
@@ -132,6 +133,12 @@ pub fn take(args: &[String], simulation: bool) -> io::Result<()> {
         let input =
             if c == '<' { Input { keys: vec![Key::Backspace], ..at(None) } } else { Input { typed: c.into(), ..at(None) } };
         rest(&mut app, &input, 0.01);
+    }
+    for way in swipe.chunks_exact(2) {
+        rest(&mut app, &Input { pressed: true, ..at(Some(&way[0])) }, 0.01);
+        rest(&mut app, &at(Some(&way[1])), 0.01);
+        rest(&mut app, &Input { released: true, ..at(Some(&way[1])) }, 0.01);
+        rest(&mut app, &at(None), 1.0);
     }
     if let [from, .., to] = drag[..] {
         rest(&mut app, &Input { pressed: true, ..at(Some(&from)) }, 0.01);

@@ -66,7 +66,7 @@ checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
 
 [[package]]
 name = "fan-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "fan-daemon"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "ctrlc",
  "fan-core",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "fan-tray"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "fan-core",
  "windows-sys 0.59.0",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "fan-ui"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "fan-core",
  "serde_json",

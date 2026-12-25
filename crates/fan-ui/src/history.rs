@@ -9,6 +9,11 @@ use fan_core::store::{self, col, Series};
 /// The last day is kept tick by tick.
 pub const FINE_SECONDS: f64 = 26.0 * 3600.0;
 const COARSE_STEP: f64 = 60.0;
+/// A view of an older time up to this long is drawn from its ticks: a column of
+/// pixels is less than a minute then.
+const CLOSE_SECONDS: f64 = 12.0 * 3600.0;
+/// So long a tick stands for what comes after it.
+const TICK_HOLDS: f64 = 10.0;
 
 /// One column of pixels, or one minute: the lowest and the highest value in
 /// it. NaN = nothing was recorded.
@@ -128,15 +133,43 @@ impl Coarse {
         let step = (to - from) / n as f64;
         let first = (((from - self.start) / COARSE_STEP).floor().max(0.0)) as usize;
         for (i, cell) in self.cells.iter().enumerate().skip(first) {
-            let t = self.start + (i as f64 + 0.5) * COARSE_STEP;
-            if t >= to {
+            let begins = self.start + i as f64 * COARSE_STEP;
+            if begins >= to {
                 break;
             }
-            if t >= from {
-                out[(((t - from) / step) as usize).min(n - 1)].join(cell);
-            }
+            // The first one can have begun before the view.
+            out[(((begins - from).max(0.0) / step) as usize).min(n - 1)].join(cell);
         }
+        // Closer than a minute there are columns between two of them.
+        hold(&mut out, COARSE_STEP / step);
         out
+    }
+}
+
+/// Every tick of one channel in an older stretch, for a close look at it.
+pub struct Piece {
+    channel: usize,
+    from: f64,
+    to: f64,
+    ticks: Series,
+}
+
+impl Piece {
+    pub fn load(dir: &Path, channel: usize, from: f64, to: f64) -> Self {
+        let prefix = format!("ch|{channel}|");
+        Self { channel, from, to, ticks: store::read(dir, from, to, |c| c.starts_with(&prefix) || c.starts_with("c|")) }
+    }
+}
+
+/// Empty columns continue the one before, for fewer than this many columns.
+fn hold(cells: &mut [Cell], columns: f64) {
+    let mut last: Option<(usize, Cell)> = None;
+    for (i, cell) in cells.iter_mut().enumerate() {
+        if !cell.is_empty() {
+            last = Some((i, *cell));
+        } else if let Some((_, before)) = last.filter(|(at, _)| ((i - at) as f64) < columns) {
+            *cell = before;
+        }
     }
 }
 
@@ -145,6 +178,7 @@ pub struct History {
     /// The last day, every channel.
     pub fine: Series,
     pub coarse: Option<Coarse>,
+    pub piece: Option<Piece>,
 }
 
 impl History {
@@ -194,14 +228,28 @@ impl History {
         to - from > FINE_SECONDS || from < now - FINE_SECONDS
     }
 
+    /// Whether a stretch needs the ticks of an older time.
+    pub fn is_close(from: f64, to: f64, now: f64) -> bool {
+        from < now - FINE_SECONDS && to - from <= CLOSE_SECONDS
+    }
+
+    fn piece_of(&self, channel: usize, from: f64, to: f64) -> Option<&Piece> {
+        self.piece.as_ref().filter(|p| p.channel == channel && p.from <= from && to <= p.to)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn has_piece(&self, channel: usize, from: f64, to: f64) -> bool {
+        self.piece_of(channel, from, to).is_some()
+    }
+
     pub fn cells(&self, channel: usize, from: f64, to: f64, n: usize, now: f64) -> Vec<Cell> {
-        let mut out = if Self::is_long(from, to, now) {
-            match &self.coarse {
-                Some(c) if c.channel == channel => c.cells(from, to, n),
-                _ => vec![Cell::EMPTY; n],
-            }
-        } else {
-            vec![Cell::EMPTY; n]
+        let piece = self.piece_of(channel, from, to).filter(|_| Self::is_close(from, to, now));
+        let month = self.coarse.as_ref().filter(|c| c.channel == channel && Self::is_long(from, to, now));
+        let mut out = match (piece, month) {
+            (Some(p), _) => Columns::of(&p.ticks, channel).cells(from, to, n),
+            // Also until the piece has been read.
+            (None, Some(c)) => c.cells(from, to, n),
+            (None, None) => vec![Cell::EMPTY; n],
         };
         for (a, b) in out.iter_mut().zip(Columns::of(&self.fine, channel).cells(from, to, n)) {
             a.join(&b);
@@ -209,15 +257,7 @@ impl History {
         // A tick is a second and more: at a close look there are columns
         // without one. They continue the one before.
         // The chip holds its duty while a tick is late.
-        let ticks = 10.0 / ((to - from) / n as f64);
-        let mut last: Option<(usize, Cell)> = None;
-        for (i, cell) in out.iter_mut().enumerate() {
-            if !cell.is_empty() {
-                last = Some((i, *cell));
-            } else if let Some((_, before)) = last.filter(|(at, _)| ((i - at) as f64) < ticks) {
-                *cell = before;
-            }
-        }
+        hold(&mut out, TICK_HOLDS / ((to - from) / n as f64));
         out
     }
 }
@@ -280,11 +320,19 @@ mod tests {
             }
         }
         r.flush();
-        let h = History { coarse: Some(Coarse::load(&dir, 0, now - 30.0 * 86_400.0, now)), ..Default::default() };
+        let mut h = History { coarse: Some(Coarse::load(&dir, 0, now - 30.0 * 86_400.0, now)), ..Default::default() };
         let c = h.cells(0, now - 30.0 * 86_400.0, now, 300, now);
         let seen: Vec<f32> = c.iter().filter(|c| !c.is_empty()).map(|c| c.average.0).collect();
         assert_eq!(seen, [20.0, 3.0]);
         assert_eq!(c[100].average.0, 20.0);
+        // A close look: a line made of minutes, and then of ticks.
+        let (from, to) = (now - 3.0 * 86_400.0, now - 3.0 * 86_400.0 + 600.0);
+        assert!(h.cells(0, from + 60.0, to, 300, now).iter().all(|c| c.average.0 == 3.0));
+        h.piece = Some(Piece::load(&dir, 0, from - 60.0, to + 60.0));
+        assert!(h.has_piece(0, from, to) && !h.has_piece(1, from, to) && !h.has_piece(0, from - 90.0, to));
+        let ticks = &h.piece.as_ref().unwrap().ticks;
+        assert_eq!((ticks.len(), ticks.names().len()), (661, 2));
+        assert!(h.cells(0, from, to, 600, now).iter().all(|c| c.average.0 == 3.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

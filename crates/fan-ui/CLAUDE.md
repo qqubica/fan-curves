@@ -76,9 +76,13 @@ command line.
   hand, lights up all bars of its degree.
 - **The four numbers** under it come from `whatif::replay` on the last seven days, in the worker. A new question replaces a waiting
   one, so a drag never queues up work.
-- **History**: 10 minutes to 30 days. The last 26 hours are in memory tick by tick; the month in cells of one minute, read when it is
-  first needed. Wheel moves by a tenth, with Shift by a whole view, with Ctrl it zooms around the pointer; drag moves; double-click or
-  "Back to now" returns. The pointer shows the values and what the journal says about that moment. Holes are holes: a gap longer than
+- **History**: 10 minutes to 30 days, and by zooming down to 30 seconds. The last 26 hours are in memory tick by tick; the month in
+  cells of one minute, read when it is first needed. An older view of up to 12 hours is drawn from its ticks (`history::Piece`), which the
+  worker reads for it; until they come, the minutes stand in.
+  **Drag marks a part and zooms into it** (Kuba, 2026-12-26), Shift and drag moves, Escape lets go of the mark. The wheel moves by a
+  tenth, with Shift by a whole view, with Ctrl it zooms around the pointer. "Zoom out" or a double-click goes back one marked zoom at a
+  time (`App::wider`), and without one to now, when the button is called "Back to now". A new range or a click in the journal forgets
+  the steps. A part that reaches to now goes on following the clock. The pointer shows the values and what the journal says about that moment. Holes are holes: a gap longer than
   ten seconds is never drawn as a line or as a stop, and a time in which the BIOS had the fans is a hole in the speed. The time axis
   follows the clock of the wall over a change between summer and winter time.
 - **Reaction** (tab): the knobs of the channel, then the groups with a switch. The ranges are in `panel.rs`; a test holds them
@@ -98,7 +102,7 @@ draws the real window into a file, without a window, and works while the screen 
 release build a whole day; without `--sim` it is the picture of the running daemon, and nothing is changed as long as nothing is clicked. The picture
 is taken as soon as the history, the preview and the checkup are there, about a second after the start; `wait SECONDS` waits for that time
 instead, for more ticks. The options are at the top of
-`win/picture.rs` (also `mouse`, `click`, `double`, `type` with `<` for Backspace, `tabs`, `scale`, `simple`). The tests in `view/mod.rs` use the window like
+`win/picture.rs` (also `mouse`, `click`, `swipe` = a drag that lets go, `double`, `type` with `<` for Backspace, `tabs`, `scale`, `simple`). The tests in `view/mod.rs` use the window like
 a person: they look for a word on the screen and click it. Add to them when you add something that can be clicked.
 
 ## Traps

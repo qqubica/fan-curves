@@ -1290,3 +1290,18 @@ a PC that other work kept busy. Where the two series differ, both numbers stand 
   makes up; all statistics are the same.
 - *Not done.* The chip is asked byte by byte, with about 220 calls into PawnIO on every tick; that is nearly all of the 1.9 ms of the engine.
   Asking for a whole page at once may halve it. Only the real chip can prove that, and 1 ms a second is nothing that anybody would notice.
+
+## 2026-12-26 — a drag over the history zooms into it (1.2.0)
+
+Kuba: "I should be [able] to zoom in on the history graph [...] by pressing one time and dragging to the left or right and then this area
+should zoom in for me."
+
+- *A plain drag moved the time until now.* It marks a part instead; moving is on the wheel, which it was on as well, and on Shift and drag.
+- *The way back is by steps.* After a mark in the 30 days and another one in it, "Zoom out" shows the first part again, and then the
+  30 days as they were, live if they were live. It takes the place of "Back to now", so the header needs no more room.
+- *A close look at an old day was made of dots.* Older than 26 hours there was one value a minute, and at less than 11 hours for the
+  width of the graph that leaves empty columns between two of them. By the wheel one hardly came there; by a drag in the 30 days one does
+  every time. Now the worker reads the ticks of that stretch from the files.
+- *A view of one old day did not say which day it is*: the axis had only hours. Its first hour has the name of the day now, and so has the
+  time under the pointer.
+- The big fan speed in the sidebar was cut to "10…" at 100%.
