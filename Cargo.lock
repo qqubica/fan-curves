@@ -87,6 +87,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fan-setup"
+version = "1.2.0"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "fan-tray"
 version = "1.2.0"
 dependencies = [

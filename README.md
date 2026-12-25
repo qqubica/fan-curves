@@ -5,6 +5,17 @@ ignore short temperature spikes entirely, and ramp up smoothly only under
 *sustained* load — the way Apple laptops manage their fans, applied to your
 motherboard's fan headers and NVIDIA GPU fans.
 
+<a href="https://github.com/qqubica/fan-curves/releases/latest/download/FanCurves-Setup.exe">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/download-dark.svg">
+    <img src="docs/download-light.svg" width="300" height="68" alt="Download FanCurves-Setup.exe for Windows">
+  </picture>
+</a>
+
+For Windows 10 and 11, on a motherboard with a Nuvoton NCT6686D fan chip
+([hardware support](#hardware-support)). The setup needs the free driver
+[PawnIO](https://pawnio.eu) and says so when it is missing.
+
 ![The window: the curve over the temperatures of the last day](docs/screenshot.png)
 
 ## Why
@@ -107,17 +118,25 @@ Other Super I/O chips are not supported.
 Requirements: Windows 10/11 and [PawnIO](https://pawnio.eu). Close every other
 program that controls fans first; two at the same time work against each other.
 
-1. Download the zip of the [latest release](https://github.com/qqubica/fan-curves/releases/latest)
-   and unzip it.
-2. Open PowerShell as administrator in that folder and run
+1. Download [FanCurves-Setup.exe](https://github.com/qqubica/fan-curves/releases/latest/download/FanCurves-Setup.exe)
+   and start it.
+2. The program is not signed, so Windows can say "Windows protected your PC".
+   Click **More info**, then **Run anyway**. (Smart App Control, where it is on,
+   blocks unsigned programs without that choice.)
+3. Click **Install**. The first time, Windows asks for administrator rights.
 
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-   ```
+To update, run the newer setup the same way. An update needs no administrator.
 
-The programs are not signed, so Windows can warn about them. To build them
-yourself, install the [Rust toolchain](https://rustup.rs) and run the same script
-from the source:
+The [latest release](https://github.com/qqubica/fan-curves/releases/latest) also has
+a zip with the same programs and the PowerShell script that the setup runs. Unzip
+it, open PowerShell as administrator in that folder and run
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+To build the programs yourself, install the [Rust toolchain](https://rustup.rs)
+and run the same script from the source:
 
 ```powershell
 git clone https://github.com/qqubica/fan-curves
@@ -125,11 +144,11 @@ cd fan-curves
 powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
 ```
 
-The script copies the three programs to
-`%LOCALAPPDATA%\Programs\FanCurvesRust`, registers two logon tasks (the daemon,
-elevated and hidden; the tray icon) and starts them. Run the same script again
-to update; an update needs no elevation. `install.ps1 -Undo` brings back the
-version before the last update.
+The setup and the script do the same: they copy the three programs to
+`%LOCALAPPDATA%\Programs\FanCurvesRust`, register two logon tasks (the daemon,
+elevated and hidden; the tray icon), start them and check on your hardware that
+the fans do what the curves ask. `install.ps1 -Undo` brings back the version
+before the last update.
 
 Only the tray icon appears at logon. Click it to open the window. On first start
 the daemon detects sensors and fans and applies the **Quiet (MacBook-like)**
@@ -179,8 +198,8 @@ the previews have something to show. Nothing that a simulation does is saved.
 
 Layout: `crates/fan-core` is the engine, the simulation, the recorded history, the
 preview and the checkup; `crates/fan-daemon` the daemon and the Windows backends;
-`crates/fan-tray` and `crates/fan-ui` the icon and the window; `windows/` the install
-scripts.
+`crates/fan-tray` and `crates/fan-ui` the icon and the window; `crates/fan-setup` the
+installer; `windows/` the install scripts.
 
 This is the third generation. The first (v0.1.0–v0.3.1) was a .NET/WPF app, the
 second (0.4) the Rust port; both are in the git history.

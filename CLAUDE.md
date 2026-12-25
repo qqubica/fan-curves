@@ -38,20 +38,22 @@ Write a new rule in the file of its folder. It goes here only when it holds for 
 - `AGENTS.md` only points here. Project instructions live in this file and in the
   `CLAUDE.md` of each folder; reusable lessons go in `docs/lessons/`, one per file with a one-line summary
   first. Do not duplicate one in the other.
-- Releases v0.1.0–v0.3.1 are builds of the first generation; v1.0.1 is the first of the Rust programs. The zip comes from
-  `windows/package.ps1` and nothing else (`windows/CLAUDE.md`, "A release"). Workspace version is in `Cargo.toml`
+- Releases v0.1.0–v0.3.1 are builds of the first generation; v1.0.1 is the first of the Rust programs. The setup and the zip come
+  from `windows/package.ps1` and nothing else (`windows/CLAUDE.md`, "A release"). Workspace version is in `Cargo.toml`
   (`[workspace.package]`). `gh release create` makes the tag remotely — run `git fetch --tags` after.
 
 ## Layout
 
 - `crates/fan-core` — everything that needs no operating system: the engine and its parts, the simulated PC, the
   recorded history and the journal, the preview, the checkup, the language between the programs (`proto`, `client`),
-  the Linux backend (`hwmon`), and `icon` (the app mark as pixels, plus the `.res` encoder that the `build.rs` of all
-  three programs includes by path to embed it as the executables' icon; MSVC links a `.res` directly, no `rc.exe`).
+  the Linux backend (`hwmon`), and `icon` (the app mark as pixels, plus the `.res` encoder that the `build.rs` of every
+  program includes by path to embed it as the executables' icon; MSVC links a `.res` directly, no `rc.exe`).
 - `crates/fan-daemon` — the resident program, in three processes: a guardian, the engine (tick loop, IPC server,
   records, motherboard) and a host for the GPU library.
 - `crates/fan-tray` — the icon in the notification area (Windows).
 - `crates/fan-ui` — the window (Windows, Direct2D).
+- `crates/fan-setup` — the installer as one file (`FanCurves-Setup.exe`), a dialog around `install.ps1`. Its rules are in
+  `windows/CLAUDE.md`, "The setup".
 - `windows/` — `install.ps1`, and the two files it copies beside the binaries: `register-autostart.ps1` (creates the
   logon tasks) and `start-daemon.vbs` (hidden launcher).
 - `docs/` — `history.md`, `lessons/`, `this-pc.md` (Kuba's hardware and what was measured on it), README pictures.

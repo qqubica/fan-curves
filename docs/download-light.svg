@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="68" viewBox="0 0 300 68" role="img" aria-label="Download for Windows">
+  <rect x=".75" y=".75" width="298.5" height="66.5" rx="14" fill="#0a0a0d" stroke="#0a0a0d" stroke-width="1.5"/>
+  <g transform="translate(36 34)">
+    <circle r="20" fill="#1b1b22"/>
+    <g fill="#ffffff">
+      <ellipse cy="-10.6" rx="3.5" ry="6.8"/>
+      <ellipse cy="-10.6" rx="3.5" ry="6.8" transform="rotate(120)"/>
+      <ellipse cy="-10.6" rx="3.5" ry="6.8" transform="rotate(240)"/>
+      <circle r="4"/>
+    </g>
+  </g>
+  <g font-family="'Segoe UI Variable Text','Segoe UI',system-ui,-apple-system,Roboto,Helvetica,Arial,sans-serif">
+    <text x="70" y="31" font-size="17" font-weight="600" fill="#ffffff">Download for Windows</text>
+    <text x="70" y="50" font-size="12.5" fill="#a9a9b2">FanCurves-Setup.exe · 64-bit</text>
+  </g>
+  <path d="M271 23v16m-6.5-6.5L271 39l6.5-6.5M263 45h16" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

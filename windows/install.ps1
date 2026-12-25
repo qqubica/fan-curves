@@ -37,6 +37,8 @@ $profileFile = Join-Path $env:APPDATA 'FanCurves\profile.json'
 $daemon = Join-Path $install 'fan-daemon.exe'
 $binaries = 'fan-daemon.exe', 'fan-tray.exe', 'fan-ui.exe'
 $launchers = 'register-autostart.ps1', 'start-daemon.vbs'
+# Only a release has them. What is inside the programs must come with its license.
+$licenses = 'LICENSE', 'THIRD-PARTY.txt'
 $tasks = 'FanCurvesDaemon', 'FanCurvesTray'
 $checkSeconds = 45
 # Asks the daemon's guardian to end, see Stop-Daemon.
@@ -203,7 +205,9 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $elevated -and -not (Test-TasksRegistered)) {
-    throw 'The logon tasks are not registered yet. Run this script once from an elevated PowerShell.'
+    # fan-setup looks for this exit code and starts itself again with the rights.
+    [Console]::Error.WriteLine('The logon tasks are not registered yet. Run this script once from an elevated PowerShell.')
+    exit 5
 }
 if ($Undo) {
     Restore-Previous
@@ -246,7 +250,8 @@ try {
     New-Item -ItemType Directory -Path $install -Force | Out-Null
     Set-Content -LiteralPath $unproven -Value 'This version has not passed its check yet.'
     Copy-Files (@($binaries | ForEach-Object { Join-Path $built $_ }) +
-        @($launchers | ForEach-Object { Join-Path $PSScriptRoot $_ })) $install
+        @($launchers | ForEach-Object { Join-Path $PSScriptRoot $_ }) +
+        @($licenses | ForEach-Object { Join-Path $PSScriptRoot $_ } | Where-Object { Test-Path $_ })) $install
     if ($elevated) {
         $registered = Invoke-Tool $daemon '--install-autostart'
         if ($registered.Code -ne 0) { throw "Could not register the logon tasks. $($registered.Text)" }

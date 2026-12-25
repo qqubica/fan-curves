@@ -1,0 +1,23 @@
+[package]
+name = "fan-setup"
+description = "The installer of Fan Curves as one file: carries the programs and runs install.ps1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fan-setup"
+path = "src/main.rs"
+# A test program has no manifest, and without one Windows does not have TaskDialogIndirect.
+test = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

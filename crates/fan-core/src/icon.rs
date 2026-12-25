@@ -88,6 +88,11 @@ pub fn rgba_sized(size: usize) -> Vec<u8> {
 /// with one 32-bit image per `RESOURCE_SIZES` entry. MSVC's linker takes a
 /// `.res` as a plain input, so no resource compiler is needed.
 pub fn windows_res() -> Vec<u8> {
+    windows_res_with(None)
+}
+
+/// The same with an application manifest, for a program that needs one.
+pub fn windows_res_with(manifest: Option<&str>) -> Vec<u8> {
     // One resource entry: header with numeric type and name, then the data
     // padded to a DWORD boundary.
     fn entry(out: &mut Vec<u8>, kind: u16, name: u16, flags: u16, data: &[u8]) {
@@ -111,6 +116,7 @@ pub fn windows_res() -> Vec<u8> {
     }
     const RT_ICON: u16 = 3;
     const RT_GROUP_ICON: u16 = 14;
+    const RT_MANIFEST: u16 = 24;
 
     let mut res = Vec::new();
     entry(&mut res, 0, 0, 0, &[]); // the empty leading entry every .res starts with
@@ -129,6 +135,9 @@ pub fn windows_res() -> Vec<u8> {
         group.extend_from_slice(&id.to_le_bytes());
     }
     entry(&mut res, RT_GROUP_ICON, 1, 0x1030, &group);
+    if let Some(text) = manifest {
+        entry(&mut res, RT_MANIFEST, 1, 0x1030, text.as_bytes());
+    }
     res
 }
 

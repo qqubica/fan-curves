@@ -41,14 +41,34 @@
   `-install -silent`). If locally built binaries fail to start with 0x800711C7, Smart App Control went back to enforcement (registry
   `VerifiedAndReputablePolicyState`).
 
+## The setup
+
+`crates/fan-setup` is the installer that the download button in the README gives: one file that carries the folder of the zip,
+unpacks it into `%TEMP%`, runs `install.ps1` without a window and says in a dialog what came out.
+
+- **It decides nothing about an installation.** What an install or an update does belongs in `install.ps1`, so that there is one way.
+- **`install.ps1` ends with exit code 5**, before it changes anything, when it needs administrator rights and has none. The setup
+  then starts itself again with them (`--install-for <LOCALAPPDATA>`). An update never gets there. When the rights come from another
+  Windows account it stops, because the programs would go to that account.
+- It asks for PawnIO before the installation, and goes on by itself when the driver is there. It does not download anything.
+- It opens the browser and the window through Explorer: with administrator rights of its own, it would hand them on.
+- The task dialog needs the manifest that `build.rs` embeds. A program without it does not even start (no `TaskDialogIndirect`), so
+  the crate has no test program.
+- An ordinary `cargo build` makes an empty setup that says so. `FAN_SETUP_PAYLOAD=<folder>` fills it; `package.ps1` sets it.
+- **To test it**, fill it with a folder whose `install.ps1` is changed as described above, and start it with `LOCALAPPDATA` and
+  `FAN_CURVES_SOCKET` of its own, on a desktop of its own (`CreateDesktop`): nothing shows on the screen, `PrintWindow` takes the picture
+  and `TDM_CLICK_BUTTON` clicks.
+
 ## A release
 
-`windows/package.ps1` makes `target\FanCurves-<version>-win-x64.zip`: the three programs, `install.ps1` with its two files, `INSTALL.txt`
-and the licenses. Commit and push first, because the script names the commit that it was built from.
+`windows/package.ps1` makes `target\FanCurves-Setup.exe` and `target\FanCurves-<version>-win-x64.zip`: the three programs, `install.ps1`
+with its two files, `INSTALL.txt` and the licenses. Commit and push first, because the script names the commit that it was built from.
 
 - **Never put the files of `target\release` into a release.** They need `vcruntime140.dll`, which many PCs do not have, and they contain
   paths of the user who built them. The script builds with other flags into `target\package` and refuses a program that has either.
 - `install.ps1` is the same file in the source and in the zip. With `fan-daemon.exe` beside it, it installs that one and builds nothing.
 - `THIRD-PARTY.txt` is made from `cargo tree`. The release number of the PawnIO modules in it is written by hand: change it together with
   the `.bin` files.
-- Publish: `gh release create v<version> <zip> --title "Fan Curves <version>" --notes-file <file>`.
+- **Every release needs `FanCurves-Setup.exe` under exactly this name.** The download button points at
+  `releases/latest/download/FanCurves-Setup.exe`, so a latest release without it breaks the button.
+- Publish: `gh release create v<version> <setup> <zip> --title "Fan Curves <version>" --notes-file <file>`.

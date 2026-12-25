@@ -1305,3 +1305,17 @@ should zoom in for me."
 - *A view of one old day did not say which day it is*: the axis had only hours. Its first hour has the name of the day now, and so has the
   time under the pointer.
 - The big fan speed in the sidebar was cut to "10…" at 100%.
+
+## 2026-12-26 — a download button and a setup in one file
+
+Kuba: "Add a download button on github that would just download the exe file to install."
+
+- *There was no exe to give.* A release had a zip, and the way to install was a line in an elevated PowerShell. The new `fan-setup` carries
+  that zip's folder and runs the same `install.ps1`, so the proof on the hardware and the way back are the same for both.
+- *The button always gives the newest release*: the file has no version in its name, and GitHub has a fixed address for a file of the
+  latest release.
+- *Own program instead of an installer kit* (Inno Setup, NSIS): no tool to install before a release, and the work was in the script already.
+- *Tested in a sandbox with a simulated daemon*: a first install, a missing PawnIO that appears while the setup waits, an update that
+  does not pass its check and is taken back, administrator rights from another account. The question of Windows for the
+  rights was not tested, because it opens over the work of whoever uses the PC.
+- The license texts are installed beside the programs now.
